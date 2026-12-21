@@ -74,11 +74,16 @@ def delete_record(data, session_id, now=None, refresh=True):
     return {'ok': True}
 
 
-def command(data, action, category=None, now=None, boot_time=None, refresh=True):
+def command(data, action, category=None, now=None, boot_time=None, refresh=True, shortcut_categories=(),
+            report_state=False, continuous=False, timezone=None, history_timezone=None):
     data = Path(data)
     t = engine(data)
     now = int(time.time()) if now is None else int(now)
-    if action not in ('start', 'pause', 'resume', 'stop', 'switch', 'discard', 'restore', 'tick', 'sleep', 'wake'):
+    if timezone is None:
+        timezone, history_timezone = t.timer_timezones(data)
+    zone_name = timezone.key if timezone is not None else None
+    if action not in ('start', 'pause', 'resume', 'stop', 'switch', 'discard', 'restore', 'tick', 'sleep', 'wake',
+                      'shortcut_start', 'shortcut_toggle'):
         raise ValueError(_('未知计时操作'))
     if category is not None and category not in t.CATEGORIES:
         raise ValueError(_('请先保存这个活动类别'))
@@ -89,16 +94,25 @@ def command(data, action, category=None, now=None, boot_time=None, refresh=True)
     try:
         with db:
             db.execute('BEGIN IMMEDIATE')
-            state = t.load(db, now, cache=data / 'legacy-cache-disabled')
-            if t.running(state) and state['last_tick'] and boot_time and state['last_tick'] < boot_time:
+            state = t.load(db, now, cache=data / 'legacy-cache-disabled', timezone=history_timezone or timezone)
+            if not continuous and t.running(state) and state['last_tick'] and boot_time and state['last_tick'] < boot_time:
                 t.pause(state, max(state['anchor'], state['last_tick']))
-            if action == 'tick' and t.running(state) and state['last_tick'] and now - state['last_tick'] > 60:
+            if not continuous and action == 'tick' and t.running(state) and state['last_tick'] and now - state['last_tick'] > 60:
                 t.pause(state, max(state['anchor'], state['last_tick']))
+            if action in ('shortcut_start', 'shortcut_toggle'):
+                if state['mode'] == 'idle':
+                    if not shortcut_categories:
+                        raise ValueError(_('请选择要切换的活动'))
+                    previous = state['category']
+                    category = category or (previous if previous in shortcut_categories else shortcut_categories[0])
+                    action = 'start'
+                else:
+                    action = 'stop' if action == 'shortcut_toggle' else 'tick'
             if action == 'start':
                 if state['mode'] != 'idle':
                     raise ValueError(_('已有活动，请使用继续或切换活动'))
                 state.update(t.fresh(category or state['category']))
-                state.update(mode='up', anchor=now)
+                state.update(mode='up', anchor=now, timezone=zone_name)
             elif action == 'pause' or action == 'sleep':
                 t.pause(state, now)
             elif action == 'wake':
@@ -118,7 +132,7 @@ def command(data, action, category=None, now=None, boot_time=None, refresh=True)
                     t.save_session(db, state, now)
                     saved = True
                 state.update(t.fresh(category))
-                state.update(mode='up', anchor=now)
+                state.update(mode='up', anchor=now, timezone=zone_name)
             elif action == 'discard':
                 saved = t.discard_session(db, state, now)
             elif action == 'restore':
@@ -133,6 +147,8 @@ def command(data, action, category=None, now=None, boot_time=None, refresh=True)
                 pass
         if sound and refresh and Path('/System/Library/Sounds/Glass.aiff').exists():
             subprocess.Popen(['afplay', '/System/Library/Sounds/Glass.aiff'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if report_state:
+            return {'ok': True, 'active': state['mode'] != 'idle', 'running': t.running(state)}
         return {'ok': True}
     finally:
         db.close()

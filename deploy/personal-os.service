@@ -1,0 +1,28 @@
+[Unit]
+Description=Personal OS private workspace API
+After=network.target
+
+[Service]
+User=personal-os
+Group=personal-os
+StateDirectory=personal-os
+StateDirectoryMode=0700
+WorkingDirectory=/opt/personal-os
+Environment=PERSONAL_OS_DATA_DIR=/var/lib/personal-os
+Environment=SKETCHYBAR_DATA_DIR=/var/lib/personal-os/timer
+Environment=PERSONAL_OS_NO_BAR=1
+ExecStart=/usr/bin/python3 -B /opt/personal-os/personal_os/mobile_server.py --hosted
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

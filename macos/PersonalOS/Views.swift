@@ -49,6 +49,8 @@ func goalColor(_ goal: JSON) -> Color {
 }
 struct GoalRow: View {
     let goal: JSON
+    var onReplay: (() -> Void)?
+    @State private var hoveringBadge = false
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .firstTextBaseline) {
@@ -59,7 +61,22 @@ struct GoalRow: View {
             }
             Text(goalAmount(goal)).font(Theme.number(21)).monospacedDigit().foregroundStyle(Theme.ink)
             MeterBar(value: goal.number("progress"), color: goalColor(goal))
-            StatusChip(text: goalStatus(goal), color: goalColor(goal))
+            if let onReplay, isCelebratableGoal(goal) {
+                Button(action: onReplay) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "sparkles").font(.system(size: 10, weight: .semibold))
+                        Text(goalStatus(goal)).font(.system(size: 11, weight: .medium))
+                    }
+                    .foregroundStyle(goalColor(goal))
+                    .padding(.horizontal, 9).padding(.vertical, 3.5)
+                    .background(goalColor(goal).opacity(hoveringBadge ? 0.20 : 0.12), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .onHover { hoveringBadge = $0 }
+                .help("点击重放达成庆祝动效")
+            } else {
+                StatusChip(text: goalStatus(goal), color: goalColor(goal))
+            }
         }
     }
 }
@@ -67,17 +84,33 @@ struct StatCard: View {
     let label: String, value: String, detail: String, icon: String
     let color: Color
     var progress: Double?
+    var metDetailColor: Color?
+    var onCelebrate: (() -> Void)?
+    @State private var hoveringCelebrate = false
     var body: some View {
         Card {
             HStack {
                 Eyebrow(text: label)
                 Spacer()
-                Image(systemName: icon).font(.system(size: 12, weight: .semibold)).foregroundStyle(color)
-                    .frame(width: 28, height: 28).background(color.opacity(0.12), in: Circle())
+                if let onCelebrate {
+                    Button(action: onCelebrate) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(color)
+                            .frame(width: 28, height: 28)
+                            .background(color.opacity(hoveringCelebrate ? 0.22 : 0.14), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { hoveringCelebrate = $0 }
+                    .help("点击重放达成庆祝动效")
+                } else {
+                    Image(systemName: icon).font(.system(size: 12, weight: .semibold)).foregroundStyle(color)
+                        .frame(width: 28, height: 28).background(color.opacity(0.12), in: Circle())
+                }
             }
             Text(value).font(Theme.number(34)).monospacedDigit().foregroundStyle(Theme.ink)
             if let progress = progress { MeterBar(value: progress, color: color, height: 4) }
-            Text(detail).font(.caption).foregroundStyle(Theme.muted)
+            Text(detail).font(.caption).foregroundStyle(metDetailColor ?? Theme.muted)
         }
     }
 }
@@ -98,17 +131,29 @@ struct DashboardPage: View {
                 SectionHeading(title: "本周投入")
                 HStack(spacing: 14) {
                     let work = goal("total-work-weekly")
+                    let workMet = work.map(isCelebratableGoal) ?? false
                     StatCard(label: String(localized: "总工作投入"), value: compactDuration(model.stats.number("work_seconds")),
-                             detail: work.map { String(localized: "距目标还差 \(duration(max(0, $0.number("target") - $0.number("actual"))))") } ?? String(localized: "本周已保存投入"),
-                             icon: "briefcase", color: Theme.accent, progress: work?.number("progress"))
+                             detail: workGoalDetail(work),
+                             icon: "briefcase", color: workMet ? Theme.met : Theme.accent, progress: work?.number("progress"),
+                             metDetailColor: workMet ? Theme.met : nil,
+                             onCelebrate: workMet ? { if let work { model.replayCelebration(for: work) } } : nil)
                     let researchDays = goal("research-weekly-frequency")
+                    let researchDuration = goal("research-weekly-duration")
+                    let researchDaysMet = researchDays.map(isCelebratableGoal) ?? false
+                    let researchHighlight = researchDuration.flatMap { isCelebratableGoal($0) ? $0 : nil } ?? (researchDaysMet ? researchDays : nil)
                     StatCard(label: String(localized: "\(model.categoryName("research"))投入"), value: compactDuration(model.stats.number("research_seconds")),
-                             detail: String(localized: "\(Int(model.stats.number("research_days"))) 个有效投入日") + (researchDays.map { String(localized: " · 目标 \(Int($0.number("target"))) 天") } ?? ""),
-                             icon: "sparkle.magnifyingglass", color: Theme.category("research"), progress: goal("research-weekly-duration")?.number("progress"))
-                    let reading = goal("reading-weekly-frequency")
-                    StatCard(label: String(localized: "\(model.categoryName("reading"))天数"), value: String(localized: "\(Int(model.stats.number("reading_days"))) 天"),
-                             detail: reading.map { String(localized: "目标 \(Int($0.number("target"))) 天，各日累计 \(Int($0.number("minimum_daily_seconds") / 60)) 分钟") } ?? String(localized: "当天达标才算一天"),
-                             icon: "book", color: Theme.category("reading"), progress: reading?.number("progress"))
+                             detail: researchDaysDetail(days: Int(model.stats.number("research_days")), goal: researchDays),
+                             icon: "sparkle.magnifyingglass", color: Theme.category("research"), progress: researchDuration?.number("progress"),
+                             metDetailColor: researchDaysMet ? Theme.met : nil,
+                             onCelebrate: researchHighlight.map { g in { model.replayCelebration(for: g) } })
+                    if let reading = goal("reading-weekly-frequency"), reading.string("kind") == "frequency" {
+                        let readingMet = isCelebratableGoal(reading)
+                        StatCard(label: String(localized: "\(model.categoryName("reading"))天数"), value: String(localized: "\(Int(model.stats.number("reading_days"))) 天"),
+                             detail: readingDaysDetail(reading),
+                             icon: "book", color: Theme.category("reading"), progress: reading.number("progress"),
+                             metDetailColor: readingMet ? Theme.met : nil,
+                             onCelebrate: readingMet ? { model.replayCelebration(for: reading) } : nil)
+                    }
                 }
                 if model.timer.flag("active") {
                     HStack(spacing: 12) {
@@ -123,12 +168,15 @@ struct DashboardPage: View {
                 }
                 SectionHeading(title: "各项目标")
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 300), spacing: 14)], spacing: 14) {
-                    ForEach(model.goals, id: \.stringID) { goal in Card { GoalRow(goal: goal) } }
+                    ForEach(model.goals, id: \.stringID) { goal in
+                        Card { GoalRow(goal: goal) { model.replayCelebration(for: goal) } }
+                    }
                 }
                 HStack(alignment: .top, spacing: 16) {
                     Card("一周投入分布") { DailyChart(days: model.stats.objects("days")) }
                     Card("时间去了哪里") { CategoryBreakdown(values: model.stats.objects("category_totals")) }.frame(width: 330)
                 }
+                Card("工作时段分布") { HourlyWorkChart(stats: model.stats) }
                 Card("现在需要完成") {
                     if visibleTasks.isEmpty { EmptyNote(text: "眼下没有需要处理的周期任务。留出空间，继续投入。") }
                     ForEach(visibleTasks, id: \.stringID) { task in TaskRow(task: task) }
@@ -336,6 +384,124 @@ struct TrendChart: View {
     }
 }
 
+private func workPeriodName(_ id: String) -> String {
+    switch id {
+    case "morning": return String(localized: "上午")
+    case "afternoon": return String(localized: "下午")
+    case "evening": return String(localized: "晚上")
+    default: return String(localized: "凌晨")
+    }
+}
+private func workPeriodRange(_ period: JSON) -> String {
+    String(format: "%02d:00–%02d:00", Int(period.number("start_hour")), Int(period.number("end_hour")))
+}
+
+struct HourlyWorkChart: View {
+    let stats: JSON
+    @State private var hoveredLabel: String?
+    private static let hourLabels = (0..<24).map { String(format: "%02d", $0) }
+    private static let axisMarks = ["00", "04", "08", "12", "16", "20", "23"]
+    struct HourBucket: Identifiable { let id: Int; let hour: Int; let label: String; let seconds: Double; var hours: Double { seconds / 3600 } }
+    var buckets: [HourBucket] {
+        let byHour = Dictionary(uniqueKeysWithValues: stats.objects("hourly_work").map { (Int($0.number("hour")), $0.number("seconds")) })
+        return (0..<24).map { hour in
+            HourBucket(id: hour, hour: hour, label: String(format: "%02d", hour), seconds: byHour[hour] ?? 0)
+        }
+    }
+    var periods: [JSON] { stats.objects("work_periods") }
+    var timedSeconds: Double { stats.number("timed_work_seconds") }
+    var untimedSeconds: Double { stats.number("untimed_work_seconds") }
+    var topPeriod: JSON? { periods.filter { $0.number("seconds") > 0 }.max { $0.number("seconds") < $1.number("seconds") } }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if timedSeconds > 0 {
+                if let top = topPeriod {
+                    Text("主要集中在\(workPeriodName(top.string("id")))（\(workPeriodRange(top))），占 \(Int((top.number("share") * 100).rounded()))%。")
+                        .font(.caption).foregroundStyle(Theme.muted)
+                }
+                HStack(spacing: 10) {
+                    ForEach(periods, id: \.stringID) { period in
+                        let seconds = period.number("seconds")
+                        let share = Int((period.number("share") * 100).rounded())
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 4) {
+                                Text(workPeriodName(period.string("id"))).font(.caption.weight(.semibold))
+                                    .foregroundStyle(seconds > 0 ? Theme.ink : Theme.muted)
+                                Spacer()
+                                if seconds > 0 { Text("\(share)%").font(.caption2).foregroundStyle(Theme.muted).monospacedDigit() }
+                            }
+                            Text(duration(seconds)).font(.caption).monospacedDigit()
+                                .foregroundStyle(seconds > 0 ? Theme.ink : Theme.muted)
+                            Text(workPeriodRange(period)).font(.caption2).foregroundStyle(Theme.muted).monospacedDigit()
+                        }
+                        .padding(.horizontal, 10).padding(.vertical, 8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Theme.accent.opacity(seconds > 0 ? 0.06 : 0.025), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                }
+            }
+            Chart(buckets) { bucket in
+                BarMark(x: .value("时段", bucket.label), y: .value("小时", bucket.hours), width: .ratio(0.68))
+                    .foregroundStyle(Theme.accent)
+                    .cornerRadius(3)
+                    .opacity(hoveredLabel == nil || hoveredLabel == bucket.label ? 1 : 0.35)
+            }
+            .chartXScale(domain: Self.hourLabels)
+            .chartXAxis {
+                AxisMarks(values: Self.axisMarks) { value in
+                    AxisValueLabel {
+                        if let label = value.as(String.self) {
+                            Text("\(label):00").font(.caption2).foregroundStyle(Theme.muted).monospacedDigit()
+                        }
+                    }
+                }
+            }
+            .chartYAxis {
+                AxisMarks(position: .leading) { value in
+                    AxisGridLine().foregroundStyle(Theme.hairline)
+                    AxisValueLabel { if let hours = value.as(Double.self) { Text(String(format: "%gh", hours)).font(.caption2) } }
+                }
+            }
+            .chartOverlay { proxy in
+                GeometryReader { geometry in
+                    let plot = geometry[proxy.plotAreaFrame]
+                    Rectangle().fill(.clear).contentShape(Rectangle())
+                        .onContinuousHover { phase in
+                            if case .active(let location) = phase, timedSeconds > 0 {
+                                hoveredLabel = proxy.value(atX: location.x - plot.minX, as: String.self)
+                            } else {
+                                hoveredLabel = nil
+                            }
+                        }
+                    if let label = hoveredLabel, let bucket = buckets.first(where: { $0.label == label }),
+                       let x = proxy.position(forX: label) {
+                        let cardWidth: CGFloat = 156
+                        let half = plot.width / 24 / 2 + 8
+                        let right = plot.minX + x + half
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(String(format: "%02d:00–%02d:00", bucket.hour, bucket.hour + 1)).font(.caption.weight(.semibold)).monospacedDigit()
+                            Text(bucket.seconds > 0 ? duration(bucket.seconds) : String(localized: "无工作记录"))
+                                .font(.caption2).foregroundStyle(bucket.seconds > 0 ? Theme.ink : Theme.muted).monospacedDigit()
+                        }
+                        .padding(9).frame(width: cardWidth, alignment: .leading)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Theme.hairline, lineWidth: 1))
+                        .shadow(color: .black.opacity(0.08), radius: 8, y: 3)
+                        .offset(x: right + cardWidth <= geometry.size.width ? right : max(0, plot.minX + x - half - cardWidth), y: plot.minY)
+                        .allowsHitTesting(false)
+                    }
+                }
+            }
+            .overlay { if timedSeconds <= 0 { Text("这一周还没有带起始时间的工作记录").font(.callout).foregroundStyle(Theme.muted) } }
+            .frame(height: 175)
+            if untimedSeconds > 0 {
+                Text("另有 \(duration(untimedSeconds)) 工作投入未记录起始时间，未计入时段分布。")
+                    .font(.caption2).foregroundStyle(Theme.muted)
+            }
+        }
+    }
+}
+
 struct TimePage: View {
     @EnvironmentObject var model: AppModel
     @State private var selectedCategory = "research"
@@ -382,6 +548,7 @@ struct TimePage: View {
                     }
                 }
                 Card("每日时间分布") { DailyChart(days: model.stats.objects("days")) }
+                Card("工作时段分布") { HourlyWorkChart(stats: model.stats) }
                 Card {
                     HStack { Text("已保存记录").font(.headline); Spacer(); Button { showAdd = true } label: { Label("补记时间", systemImage: "plus") } }
                     if savedActivities.isEmpty { EmptyNote(text: "这一周还没有保存记录。完成计时或补记一段投入后，它会显示在这里。") }
@@ -435,7 +602,10 @@ struct ActivityRow: View {
     }
 }
 func activityTime(_ activity: JSON) -> String {
-    if !activity.string("start_time").isEmpty { return activity.string("start_time") + "–" + activity.string("end_time") }
+    if !activity.string("start_time").isEmpty {
+        let range = activity.string("start_time") + "–" + activity.string("end_time")
+        return activity.string("source") == "manual" ? String(localized: "\(range) · 补记") : range
+    }
     switch activity.string("source") {
     case "manual": return String(localized: "手工补记")
     case "legacy_log": return activity.string("logged_time").isEmpty ? String(localized: "旧日志 · 只有时长") : String(localized: "记录于 \(activity.string("logged_time"))")
@@ -447,14 +617,21 @@ struct ManualActivityEditor: View {
     @EnvironmentObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
     @State private var date = Date()
+    @State private var hasStartTime = true
+    @State private var startTime = Date()
     @State private var category = "reading"
     @State private var minutes = "30"
     @State private var goalIDs: Set<String> = []
+    @State private var overlapWarning: String?
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             Text("补记一段投入").font(.title2.bold())
             Form {
                 DatePicker("日期", selection: $date, displayedComponents: .date)
+                Toggle("记录起始时间", isOn: $hasStartTime)
+                if hasStartTime {
+                    DatePicker("起始时间", selection: $startTime, displayedComponents: .hourAndMinute)
+                }
                 Picker("类别", selection: $category) { ForEach(model.activeCategories, id: \.stringID) { c in Text(c.string("name")).tag(c.string("id")) } }
                 TextField("时长（分钟）", text: $minutes)
                 DisclosureGroup("关联更多目标（可选）") {
@@ -465,11 +642,26 @@ struct ManualActivityEditor: View {
             }.formStyle(.grouped)
             Text("同一段时间只属于一个类别；关联多个目标不会增加总投入。").font(.caption).foregroundStyle(.secondary)
             HStack { Button("取消") { dismiss() }; Spacer(); Button("保存补记") {
-                guard let seconds = validatedSeconds(minutes, unit: 60, maximum: 1440), seconds > 0 else { return }
-                model.send(["action": "add_activity", "day": localDate(date), "category": category, "seconds": seconds, "goal_ids": Array(goalIDs)], message: String(localized: "时间已补记"), completion: { dismiss() })
+                submit(allowOverlap: false)
             }.buttonStyle(.borderedProminent).disabled((validatedSeconds(minutes, unit: 60, maximum: 1440) ?? 0) < 1 || model.loading) }
-        }.padding(24).frame(width: 480, height: 470)
+        }.padding(24).frame(width: 480, height: 520)
         .onAppear { if !model.activeCategories.contains(where: { $0.string("id") == category }) { category = model.activeCategories.first?.string("id") ?? "" } }
+        .alert("时间段存在重合", isPresented: Binding(get: { overlapWarning != nil }, set: { if !$0 { overlapWarning = nil } })) {
+            Button("修改时间", role: .cancel) { overlapWarning = nil }
+            Button("仍然保存（不覆盖）") {
+                overlapWarning = nil
+                submit(allowOverlap: true)
+            }
+        } message: {
+            Text(overlapWarning ?? "")
+        }
+    }
+    private func submit(allowOverlap: Bool) {
+        guard let seconds = validatedSeconds(minutes, unit: 60, maximum: 1440), seconds > 0 else { return }
+        var payload: JSON = ["action": "add_activity", "day": localDate(date), "category": category, "seconds": seconds, "goal_ids": Array(goalIDs)]
+        if hasStartTime { payload["start_time"] = localClockTime(startTime) }
+        if allowOverlap { payload["allow_overlap"] = true }
+        model.send(payload, message: String(localized: "时间已补记"), onOverlap: { overlapWarning = $0 }, completion: { dismiss() })
     }
 }
 
@@ -501,27 +693,32 @@ struct TaskReviewEditor: View {
     @EnvironmentObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
     let task: JSON
-    @State private var text = ""
-    @State private var status = "pending"
+    @State private var text: String
+    @State private var status: String
+
+    init(task: JSON) {
+        self.task = task
+        _text = State(initialValue: task.string("review_text"))
+        _status = State(initialValue: task.string("status", "pending"))
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text(task.string("name")).font(.title2.bold())
             Text("\(task.string("period_key")) · 截止 \(task.string("due_on"))").foregroundStyle(.secondary)
             if !task.string("description").isEmpty { Text(task.string("description")).font(.callout) }
-            TextEditor(text: $text).font(.body).padding(8).background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).stroke(.quaternary)).accessibilityLabel("本期复盘内容")
+            ReviewTextEditor(text: $text, label: String(localized: "本期复盘内容"))
+                .padding(8).background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).stroke(.quaternary))
             Picker("本期状态", selection: $status) { Text("待完成").tag("pending"); Text("已完成").tag("completed"); Text("跳过").tag("skipped") }.pickerStyle(.segmented)
             HStack { Button("取消") { dismiss() }; Spacer(); Button("保存本期记录") { model.send(["action": "complete_task", "id": task.string("id"), "status": status, "text": text], message: String(localized: "本期记录已保存"), completion: { dismiss() }) }.buttonStyle(.borderedProminent).disabled(model.loading) }
         }.padding(24).frame(width: 590, height: 470)
-        .onAppear { text = task.string("review_text"); status = task.string("status", "pending") }
     }
 }
 
 struct ReviewPage: View {
     @EnvironmentObject var model: AppModel
+    @Binding var draft: WeeklyReviewDraft
     @State private var tab = "weekly"
-    @State private var text = ""
-    @State private var dirty = false
-    @State private var loadedWeek = ""
     @State private var historyFilter = "all"
     var weekReview: JSON { model.snapshot.objects("reviews").first { $0.string("week_start") == model.currentWeek } ?? [:] }
     var filteredTasks: [JSON] { model.tasks.filter { historyFilter == "all" || (historyFilter == "pending" ? $0.string("status") == "pending" : $0.string("status") != "pending") } }
@@ -532,16 +729,23 @@ struct ReviewPage: View {
                 Picker("复盘内容", selection: $tab) { Text("周度复盘").tag("weekly"); Text("周期任务与历史").tag("tasks") }.pickerStyle(.segmented).frame(maxWidth: 400)
                 if tab == "weekly" {
                     Card {
-                        HStack { Text("\(model.currentWeek) 这一周").font(.headline); Spacer(); if weekReview.flag("completed") { Label("已完成", systemImage: "checkmark.circle.fill").font(.caption).foregroundStyle(.teal) }; if dirty { Text("有未保存修改").font(.caption).foregroundStyle(.orange) } }
-                        HStack(spacing: 26) { Text("工作 \(duration(reviewStats.number("work_seconds")))"); Text("\(model.categoryName("research")) \(duration(reviewStats.number("research_seconds")))"); Text("\(model.categoryName("reading"))有效日 \(Int(reviewStats.number("reading_days")))") }.font(.subheadline)
+                        HStack { Text("\(model.currentWeek) 这一周").font(.headline); Spacer(); if weekReview.flag("completed") { Label("已完成", systemImage: "checkmark.circle.fill").font(.caption).foregroundStyle(.teal) }; if draft.isDirty { Text("有未保存修改").font(.caption).foregroundStyle(.orange) } }
+                        HStack(spacing: 26) { Text("工作 \(duration(reviewStats.number("work_seconds")))"); Text("\(model.categoryName("research")) \(duration(reviewStats.number("research_seconds")))") }.font(.subheadline)
                         if weekReview.flag("completed") { Text("上面的数字定格在完成复盘那天。").font(.caption).foregroundStyle(.secondary) }
-                        Text("本周做成了什么？投入与预期哪里有差距？下周准备做什么调整？").font(.callout).foregroundStyle(.secondary)
-                        TextEditor(text: Binding(get: { text }, set: { text = $0; dirty = true })).font(.body).padding(10).frame(minHeight: 250).background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 9)).overlay(RoundedRectangle(cornerRadius: 9).stroke(.quaternary)).accessibilityLabel("周度复盘正文")
-                        if dirty && loadedWeek != model.currentWeek {
-                            HStack { Text("未保存内容来自 \(loadedWeek) 这一周。").font(.caption).foregroundStyle(.orange); Button("返回编辑周") { model.selectedWeek = loadedWeek; model.refresh() } }
+                        Text("本周科研进展（选填）").font(.headline)
+                        Text("一句话就好。弄清了什么、排除了哪种可能，或卡在哪里？").font(.callout).foregroundStyle(.secondary)
+                        TextField("例如：对照实验排除了数据划分的影响", text: $draft.research)
+                            .textFieldStyle(.roundedBorder).disabled(draft.week.isEmpty).id(draft.week)
+                        Text("复盘笔记").font(.headline)
+                        Text("还有什么值得记下？下周最想推进什么？").font(.callout).foregroundStyle(.secondary)
+                        ReviewTextEditor(text: $draft.notes, label: String(localized: "周度复盘正文"))
+                            .id(draft.week).disabled(draft.week.isEmpty)
+                            .padding(10).frame(minHeight: 250).background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 9)).overlay(RoundedRectangle(cornerRadius: 9).stroke(.quaternary))
+                        if draft.isDirty && draft.week != model.currentWeek {
+                            HStack { Text("未保存内容来自 \(draft.week) 这一周。").font(.caption).foregroundStyle(.orange); Button("返回编辑周") { model.selectedWeek = draft.week; model.refresh() } }
                         }
                         HStack {
-                            if dirty { Button("放弃未保存修改") { loadReview(force: true) } }
+                            if draft.isDirty { Button("放弃未保存修改") { draft.load(week: model.currentWeek, text: weekReview.string("text")) }.disabled(model.loading) }
                             Spacer()
                             Button("保存草稿") { save(completed: false) }.disabled(model.loading)
                             Button("完成周复盘") { save(completed: true) }.buttonStyle(.borderedProminent).disabled(model.loading)
@@ -551,7 +755,7 @@ struct ReviewPage: View {
                     Card("已有周复盘") {
                         if model.snapshot.objects("reviews").isEmpty { EmptyNote(text: "保存第一篇周复盘后，会在这里形成历史。") }
                         ForEach(model.snapshot.objects("reviews"), id: \.stringID) { review in
-                            HStack { Text(review.string("week_start")); Text(review.flag("completed") ? "已完成" : "草稿").font(.caption).foregroundStyle(.secondary); Spacer(); Text(String(review.string("text").prefix(45))).font(.caption).foregroundStyle(.secondary).lineLimit(1); Button("查看") { model.selectedWeek = review.string("week_start"); model.refresh() }.disabled(dirty) }
+                            HStack { Text(review.string("week_start")); Text(review.flag("completed") ? "已完成" : "草稿").font(.caption).foregroundStyle(.secondary); Spacer(); Text(String(review.string("text").prefix(45))).font(.caption).foregroundStyle(.secondary).lineLimit(1); Button("查看") { model.selectedWeek = review.string("week_start"); model.refresh() }.disabled(draft.isDirty) }
                         }
                     }
                 } else {
@@ -564,18 +768,23 @@ struct ReviewPage: View {
                 }
             }.padding(28)
         }
-        .onAppear { loadReview(force: true) }
-        .onChange(of: model.currentWeek) { _ in loadReview(force: false) }
-        .onChange(of: model.snapshot.objects("reviews").count) { _ in if !dirty { loadReview(force: true) } }
+        .onAppear(perform: syncReview)
+        .onChange(of: model.snapshot.string("week_start")) { _ in syncReview() }
+        .onChange(of: weekReview.string("text")) { _ in syncReview() }
     }
     var reviewStats: JSON { weekReview.flag("completed") ? weekReview.object("statistics") : model.stats }
-    private func loadReview(force: Bool) {
-        if dirty && !force { return }
-        loadedWeek = ""; text = weekReview.string("text"); loadedWeek = model.currentWeek; dirty = false
+    private func syncReview() {
+        let week = model.snapshot.string("week_start")
+        guard !week.isEmpty else { return }
+        draft.sync(week: week, text: weekReview.string("text"))
     }
     private func save(completed: Bool) {
-        guard loadedWeek == model.currentWeek else { model.error = String(localized: "复盘周已切换。请先回到原周保存修改，或放弃修改后再加载当前周。"); return }
-        model.send(["action": "save_review", "week_start": loadedWeek, "text": text, "completed": completed], message: completed ? String(localized: "周复盘已完成") : String(localized: "草稿已保存"), completion: { dirty = false })
+        let week = draft.week
+        guard week == model.currentWeek else { model.error = String(localized: "复盘周已切换。请先回到原周保存修改，或放弃修改后再加载当前周。"); return }
+        let submittedText = draft.text
+        model.send(["action": "save_review", "week_start": week, "text": submittedText, "completed": completed],
+                   message: completed ? String(localized: "周复盘已完成") : String(localized: "草稿已保存"),
+                   completion: { draft.didSave(week: week, text: submittedText) })
     }
 }
 
@@ -587,12 +796,15 @@ struct EditorTarget: Identifiable {
 struct SettingsPage: View {
     @EnvironmentObject var model: AppModel
     @State private var editor: EditorTarget?
+    @State private var pendingDeletion: EditorTarget?
     @State private var appLanguage = AppLanguage.selected
     @AppStorage("dailySplashEnabled") private var splashEnabled = true
     @AppStorage("showMenuBarTimer") private var showMenuBarTimer = false
     private var profileSummary: String {
         let trial = model.profile.object("trial")
-        var parts = [model.profile.string("timezone"), String(localized: "周一开始")]
+        let timezone = model.effectiveTimezone
+        var parts = [model.profile.flag("follow_device_timezone") ? String(localized: "跟随设备 · \(timezone)") : timezone,
+                     String(localized: "周一开始")]
         if trial["weeks"] != nil { parts.append(String(localized: "\(Int(trial.number("weeks"))) 周试运行")) }
         return parts.joined(separator: " · ")
     }
@@ -623,22 +835,28 @@ struct SettingsPage: View {
                 }
                 Card {
                     HStack { Text("每周投入目标").font(.headline); Spacer(); Button { editor = EditorTarget(kind: "goal", item: [:]) } label: { Label("添加目标", systemImage: "plus") } }
+                    if model.profile.objects("goals").isEmpty { EmptyNote(text: "还没有设定每周目标。点右上角可以随时添加。") }
                     ForEach(model.profile.objects("goals"), id: \.stringID) { goal in
                         HStack {
                             VStack(alignment: .leading, spacing: 4) { Text(goal.string("name")); Text(goalSummary(goal)).font(.caption).foregroundStyle(.secondary) }
-                            Spacer(); Button("编辑") { editor = EditorTarget(kind: "goal", item: goal) }
+                            Spacer()
+                            Button("编辑") { editor = EditorTarget(kind: "goal", item: goal) }
+                            Button("删除", role: .destructive) { pendingDeletion = EditorTarget(kind: "goal", item: goal) }
                         }.padding(.vertical, 5)
                     }
                 }
                 Card {
                     HStack { Text("周期任务").font(.headline); Spacer(); Button { editor = EditorTarget(kind: "task", item: [:]) } label: { Label("添加任务", systemImage: "plus") } }
+                    if model.profile.objects("task_templates").isEmpty { EmptyNote(text: "还没有设定周期任务。点右上角可以随时添加。") }
                     ForEach(model.profile.objects("task_templates"), id: \.stringID) { task in
                         HStack {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(task.string("name"))
                                 (Text("\(recurrenceName(task.object("recurrence").string("kind"))) · 截止前 \(Int(task.object("visibility").number("days", 1))) 天开始提醒") + Text(task.flag("enabled", true) ? "" : " · 已停用")).font(.caption).foregroundStyle(.secondary)
                             }
-                            Spacer(); Button("编辑") { editor = EditorTarget(kind: "task", item: task) }
+                            Spacer()
+                            Button("编辑") { editor = EditorTarget(kind: "task", item: task) }
+                            Button("删除", role: .destructive) { pendingDeletion = EditorTarget(kind: "task", item: task) }
                         }.padding(.vertical, 5)
                     }
                     Text("修改只影响以后各期，已有记录不变。").font(.caption2).foregroundStyle(.tertiary)
@@ -657,6 +875,7 @@ struct SettingsPage: View {
                     Toggle("在菜单栏显示计时器", isOn: $showMenuBarTimer)
                     Text("在屏幕顶部的菜单栏里开始、暂停或切换计时。").font(.caption).foregroundStyle(Theme.muted)
                 }
+                MobileAccessCard(access: model.mobileAccess, backendRoot: model.backendRoot)
                 Card("每日彩蛋") {
                     Toggle("每天第一次打开时，先看一幅名画和一句诗词", isOn: $splashEnabled)
                     HStack {
@@ -681,6 +900,21 @@ struct SettingsPage: View {
                 default: GeneralSettingsEditor()
                 }
             }.environmentObject(model)
+        }
+        .confirmationDialog(pendingDeletion?.kind == "goal" ? String(localized: "删除这个每周目标？") : String(localized: "删除这个周期任务？"),
+                            isPresented: Binding(get: { pendingDeletion != nil }, set: { if !$0 { pendingDeletion = nil } }),
+                            presenting: pendingDeletion) { target in
+            Button(target.kind == "goal" ? "删除目标" : "删除任务", role: .destructive) {
+                let collection = target.kind == "goal" ? "goals" : "task_templates"
+                let message = target.kind == "goal" ? String(localized: "目标已删除") : String(localized: "任务已删除")
+                model.removeProfileItem(collection, id: target.item.string("id"), message: message)
+            }
+        } message: { target in
+            if target.kind == "goal" {
+                Text("「\(target.item.string("name"))」删除后不再计入本周目标；已完成的周复盘仍保留历史快照。")
+            } else {
+                Text("「\(target.item.string("name"))」删除后不再生成新的待办；以往已完成的历史记录仍会保留。")
+            }
         }
     }
     private func goalSummary(_ goal: JSON) -> String {
@@ -743,6 +977,7 @@ struct GoalEditor: View {
     @State private var maximumHours = "5"
     @State private var days = 3
     @State private var dailyMinutes = "30"
+    @State private var confirmDelete = false
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             Text(item.isEmpty ? "添加每周目标" : "编辑每周目标").font(.title2.bold())
@@ -776,8 +1011,21 @@ struct GoalEditor: View {
                 }
             }.formStyle(.grouped)
             Text("修改立即生效；已完成的周复盘仍按当时的目标和数字。").font(.caption).foregroundStyle(.secondary)
-            HStack { Button("取消") { dismiss() }; Spacer(); Button("保存目标") { save() }.buttonStyle(.borderedProminent).disabled(!valid || model.loading) }
+            HStack {
+                if !item.isEmpty { Button("删除目标", role: .destructive) { confirmDelete = true }.disabled(model.loading) }
+                Button("取消") { dismiss() }
+                Spacer()
+                Button("保存目标") { save() }.buttonStyle(.borderedProminent).disabled(!valid || model.loading)
+            }
         }.padding(24).frame(width: 560, height: 650)
+        .alert("删除这个每周目标？", isPresented: $confirmDelete) {
+            Button("取消", role: .cancel) {}
+            Button("删除目标", role: .destructive) {
+                model.removeProfileItem("goals", id: item.string("id"), message: String(localized: "目标已删除"), completion: { dismiss() })
+            }
+        } message: {
+            Text("「\(item.string("name"))」删除后不再计入本周目标；已完成的周复盘仍保留历史快照。")
+        }
         .onAppear {
             name = item.string("name"); kind = item.string("kind", "frequency"); strength = item.string("strength", "flexible")
             let filter = item.object("filter"); scope = filter.flag("counts_as_work") ? "work" : "category"
@@ -826,6 +1074,7 @@ struct TaskTemplateEditor: View {
     @State private var displayDays = 7
     @State private var enabled = true
     @State private var starts = Date()
+    @State private var confirmDelete = false
     let weekdays = [("monday", String(localized: "周一")), ("tuesday", String(localized: "周二")), ("wednesday", String(localized: "周三")), ("thursday", String(localized: "周四")), ("friday", String(localized: "周五")), ("saturday", String(localized: "周六")), ("sunday", String(localized: "周日"))]
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -847,8 +1096,21 @@ struct TaskTemplateEditor: View {
                 DatePicker("开始日期", selection: $starts, displayedComponents: .date)
             }.formStyle(.grouped)
             Text("到了提醒时间才会出现在待办里，每一期分开记录。").font(.caption).foregroundStyle(.secondary)
-            HStack { Button("取消") { dismiss() }; Spacer(); Button("保存任务") { save() }.buttonStyle(.borderedProminent).disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.loading) }
+            HStack {
+                if !item.isEmpty { Button("删除任务", role: .destructive) { confirmDelete = true }.disabled(model.loading) }
+                Button("取消") { dismiss() }
+                Spacer()
+                Button("保存任务") { save() }.buttonStyle(.borderedProminent).disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.loading)
+            }
         }.padding(24).frame(width: 540, height: 550)
+        .alert("删除这个周期任务？", isPresented: $confirmDelete) {
+            Button("取消", role: .cancel) {}
+            Button("删除任务", role: .destructive) {
+                model.removeProfileItem("task_templates", id: item.string("id"), message: String(localized: "任务已删除"), completion: { dismiss() })
+            }
+        } message: {
+            Text("「\(item.string("name"))」删除后不再生成新的待办；以往已完成的历史记录仍会保留。")
+        }
         .onAppear {
             name = item.string("name"); details = item.string("description"); kind = item.object("recurrence").string("kind", "monthly")
             weekday = item.object("recurrence").string("weekday", "sunday")
@@ -877,6 +1139,7 @@ struct GeneralSettingsEditor: View {
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var timezone = ""
+    @State private var followsDevice = false
     @State private var trialDate = Date()
     @State private var weeks = 4
     var body: some View {
@@ -884,18 +1147,27 @@ struct GeneralSettingsEditor: View {
             Text("基本设置").font(.title2.bold())
             Form {
                 TextField("配置名称", text: $name)
-                TextField("时区", text: $timezone)
-                Text("例如 Asia/Shanghai。已有日级历史保留原日期。").font(.caption).foregroundStyle(.secondary)
+                Toggle("跟随设备时区", isOn: $followsDevice)
+                TextField(followsDevice ? "备用时区" : "时区", text: $timezone)
+                Text(followsDevice ? "例如 Asia/Shanghai。设备时区不可用时使用此设置。" : "例如 Asia/Shanghai。已有日级历史保留原日期。")
+                    .font(.caption).foregroundStyle(.secondary)
                 DatePicker("试运行开始", selection: $trialDate, displayedComponents: .date)
                 Stepper("先试运行 \(weeks) 周", value: $weeks, in: 1...52)
                 Text("每周从周一开始").foregroundStyle(.secondary)
             }.formStyle(.grouped)
             HStack { Button("取消") { dismiss() }; Spacer(); Button("保存") {
                 var profile = model.profile; profile["name"] = name; profile["timezone"] = timezone
+                profile["follow_device_timezone"] = followsDevice
                 var trial = profile.object("trial"); trial["weeks"] = weeks; trial["started_on"] = localDate(trialDate); profile["trial"] = trial
                 model.saveProfile(profile, completion: { dismiss() })
             }.buttonStyle(.borderedProminent).disabled(name.isEmpty || TimeZone(identifier: timezone) == nil || model.loading) }
-        }.padding(24).frame(width: 500, height: 400)
-        .onAppear { name = model.profile.string("name"); timezone = model.profile.string("timezone", "Asia/Hong_Kong"); weeks = Int(model.profile.object("trial").number("weeks", 4)); trialDate = parsedDate(model.profile.object("trial").string("started_on", model.currentDate)) }
+        }.padding(24).frame(width: 500, height: 420)
+        .onAppear {
+            name = model.profile.string("name")
+            timezone = model.profile.string("timezone", "Asia/Hong_Kong")
+            followsDevice = model.profile.flag("follow_device_timezone")
+            weeks = Int(model.profile.object("trial").number("weeks", 4))
+            trialDate = parsedDate(model.profile.object("trial").string("started_on", model.currentDate))
+        }
     }
 }

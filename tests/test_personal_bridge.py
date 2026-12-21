@@ -179,7 +179,7 @@ class BridgeTests(unittest.TestCase):
                 patch.object(t.subprocess, "check_output", return_value=f"{{ sec = {self.now + 20}, usec = 0 }}") as boot, \
                 patch.object(t, "render_timer"):
             t.main()
-        boot.assert_called_once_with(["sysctl", "-n", "kern.boottime"], text=True)
+        boot.assert_called_once_with(("sysctl", "-n", "kern.boottime"), text=True, timeout=1)
         state, _ = self.state_and_rows()
         self.assertEqual(state["mode"], "up_paused")
         self.assertEqual(state["elapsed"], 10)
@@ -305,10 +305,15 @@ class BridgeTests(unittest.TestCase):
         self.seed_unknown_table()
         self.command("start", category="research")
         self.command("tick", 30)
+        with closing(sqlite3.connect(self.data / "focus.sqlite3")) as ledger, ledger:
+            legacy_state = json.loads(ledger.execute("SELECT value FROM state WHERE id=1").fetchone()[0])
+            legacy_state.pop("timezone", None)
+            ledger.execute("UPDATE state SET value=? WHERE id=1", (json.dumps(legacy_state),))
         app_path = self.root / "app.sqlite3"
         app = domain.connect(app_path)
         try:
             profile = domain.get_profile(app)
+            profile = domain.save_profile(app, dict(profile, timezone="Pacific/Kiritimati", follow_device_timezone=True))
             manual = domain.add_manual_activity(app, {"day": "2026-11-02", "category": "reading", "seconds": 1800})
             reviews.initialize(app)
             stats = domain.build_statistics(profile, [manual], "2026-11-02", "2026-11-08", "2026-11-08")
@@ -329,6 +334,7 @@ class BridgeTests(unittest.TestCase):
             state = json.loads(db.execute("SELECT value FROM state WHERE id=1").fetchone()[0])
             self.assertEqual(state["mode"], "up_paused")
             self.assertEqual(state["elapsed"], 30)
+            self.assertEqual(state["timezone"], "Pacific/Kiritimati")
             self.assertEqual(db.execute("SELECT details FROM recovery_events").fetchone()[0], "preserve me")
         self.assertEqual(self.state_and_rows()[0]["mode"], "up")
         with self.assertRaises(ValueError):

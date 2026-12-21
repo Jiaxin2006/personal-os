@@ -4,30 +4,19 @@ import json
 from pathlib import Path
 import re
 import sqlite3
-import time
 from personal_os.i18n import _
+from plugins.timer import split_interval, timezone_for
 
 
-def _split(start, end, category):
-    rows = []
-    while start < end:
-        day = dt.datetime.fromtimestamp(start).date()
-        boundary = int(dt.datetime.combine(day + dt.timedelta(days=1), dt.time()).timestamp())
-        stop = min(end, boundary)
-        rows.append((day.isoformat(), category, stop - start))
-        start = stop
-    return rows
-
-
-def _clock(start, end):
+def _clock(start, end, timezone):
     """Local HH:MM range for records saved with clock times (timer API 2 and later)."""
     if start is None or end is None:
         return {}
-    return dict(start_time=time.strftime("%H:%M", time.localtime(start)),
-                end_time=time.strftime("%H:%M", time.localtime(end)), precision="minute")
+    return dict(start_time=dt.datetime.fromtimestamp(start, timezone).strftime("%H:%M"),
+                end_time=dt.datetime.fromtimestamp(end, timezone).strftime("%H:%M"), precision="minute")
 
 
-def read_activities(data_dir, first, last, now):
+def read_activities(data_dir, first, last, now, history_timezone=None):
     data_dir = Path(data_dir)
     dt.date.fromisoformat(first)
     dt.date.fromisoformat(last)
@@ -43,11 +32,12 @@ def read_activities(data_dir, first, last, now):
             if 'sessions' in tables:
                 columns = {row[1] for row in db.execute("PRAGMA table_info(sessions)")}
                 times = "started_at,ended_at" if {"started_at", "ended_at"} <= columns else "NULL,NULL"
-                for row in db.execute("SELECT id,day,category,seconds,%s FROM sessions WHERE day BETWEEN ? AND ? ORDER BY day,id" % times, (first, last)):
+                zone_column = "timezone" if "timezone" in columns else "NULL"
+                for row in db.execute("SELECT id,day,category,seconds,%s,%s FROM sessions WHERE day BETWEEN ? AND ? ORDER BY day,id" % (times, zone_column), (first, last)):
                     if row[3] > 0:
                         activity = dict(id="focus:%s" % row[0], day=row[1], category=row[2],
                                         seconds=row[3], source="sketchybar", precision="day", saved=True)
-                        activity.update(_clock(row[4], row[5]))
+                        activity.update(_clock(row[4], row[5], timezone_for(row[6]) or history_timezone))
                         activities.append(activity)
             if 'state' in tables:
                 row = db.execute("SELECT value FROM state WHERE id=1").fetchone()
@@ -83,7 +73,8 @@ def read_activities(data_dir, first, last, now):
     running = state['mode'] in ('up', 'down', 'overtime')
     pending = list(state.get('pending', []))
     if running:
-        pending += _split(state['anchor'], max(state['anchor'], now), state['category'])
+        zone = timezone_for(state.get('timezone')) or history_timezone
+        pending += split_interval(state['anchor'], max(state['anchor'], now), state['category'], zone)
     for index, (day, _category, seconds) in enumerate(pending):
         if first <= day <= last and seconds > 0:
             activities.append(dict(id="preview:%s" % index, day=day, category=state['category'],

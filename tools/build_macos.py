@@ -73,6 +73,7 @@ def build(output, allow_missing_translations=False, *, local_gallery=False, with
         for source in (ROOT / 'personal_os').glob('*'):
             if source.is_file() and source.suffix in ('.py', '.json'):
                 shutil.copy2(source, backend / 'personal_os' / source.name)
+        shutil.copytree(ROOT / 'personal_os/mobile', backend / 'personal_os/mobile')
         shutil.copy2(ROOT / 'plugins/timer.py', backend / 'plugins/timer.py')
         # Bundled interpreter (tools/fetch_python.py); without it the app uses a Python on the machine.
         python = ROOT / 'vendor/python'
@@ -97,8 +98,8 @@ def build(output, allow_missing_translations=False, *, local_gallery=False, with
             'CFBundleDevelopmentRegion': 'en', 'CFBundleLocalizations': ['en', 'zh-Hans'],
             'CFBundleExecutable': 'PersonalOS', 'CFBundleIdentifier': 'local.personalos.desktop',
             'CFBundleName': 'Personal OS', 'CFBundleDisplayName': 'Personal OS', 'CFBundleIconFile': 'AppIcon.icns',
-            'CFBundlePackageType': 'APPL', 'CFBundleShortVersionString': '0.1.4',
-            'CFBundleVersion': '5', 'LSMinimumSystemVersion': '13.0',
+            'CFBundlePackageType': 'APPL', 'CFBundleShortVersionString': '0.2.0',
+            'CFBundleVersion': '6', 'LSMinimumSystemVersion': '13.0',
             'LSUIElement': False,
             'NSHighResolutionCapable': True, 'LSApplicationCategoryType': 'public.app-category.productivity',
         }

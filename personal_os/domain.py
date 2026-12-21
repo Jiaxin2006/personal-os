@@ -8,12 +8,13 @@ are intentionally outside this compatibility MVP.
 import copy
 import datetime as dt
 import json
-import os
 from pathlib import Path
 import re
 import sqlite3
 import uuid
 from zoneinfo import ZoneInfo
+
+from plugins.timer import system_timezone, timezone_for
 from personal_os.i18n import _
 
 SCHEMA_VERSION = 1
@@ -21,6 +22,13 @@ KINDS = {"minimum_duration", "maximum_duration", "duration_range", "frequency", 
 STRENGTHS = {"hard", "flexible", "observe"}
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 ID_PATTERN = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
+CLOCK_TIME_PATTERN = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+WORK_PERIODS = (
+    ("morning", 6, 12),
+    ("afternoon", 12, 18),
+    ("evening", 18, 24),
+    ("night", 0, 6),
+)
 # SketchyBar shows one English word per category; the app keeps the full name.
 BAR_LABEL_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9]{0,15}$")
 BAR_LABELS = {"research": "Research", "course": "Study", "biology": "Biology", "social": "Service",
@@ -51,17 +59,38 @@ def _id(value, field="ID"):
     return value
 
 
-def local_timezone(fallback):
-    """The Mac's own time zone for a new profile (TZ first, then /etc/localtime)."""
-    candidates = [os.environ.get("TZ", ""), os.path.realpath("/etc/localtime").partition("/zoneinfo/")[2]]
-    for name in candidates:
-        try:
-            if name:
-                ZoneInfo(name)
-                return name
-        except (ValueError, KeyError, OSError):
-            continue
-    return fallback
+def _clock_time(value, field="起始时间"):
+    if not isinstance(value, str) or not CLOCK_TIME_PATTERN.fullmatch(value):
+        raise ValueError(_("{field}须为 HH:MM 时间").format(field=_(field)))
+    return value
+
+
+def _end_clock_time(start_time, seconds):
+    hour, minute = int(start_time[:2]), int(start_time[3:5])
+    total_minutes = (hour * 60 + minute + seconds // 60) % (24 * 60)
+    return "%02d:%02d" % (total_minutes // 60, total_minutes % 60)
+
+
+def _add_hourly_seconds(hourly, start_time, seconds):
+    """Distribute exact seconds from a local HH:MM start across 24 one-hour buckets."""
+    if not isinstance(start_time, str) or not CLOCK_TIME_PATTERN.fullmatch(start_time) or seconds <= 0:
+        return False
+    cursor = int(start_time[:2]) * 3600 + int(start_time[3:5]) * 60
+    remaining = seconds
+    while remaining > 0:
+        hour = (cursor // 3600) % 24
+        until_next_hour = 3600 - (cursor % 3600)
+        chunk = min(remaining, until_next_hour)
+        hourly[hour] += chunk
+        cursor += chunk
+        remaining -= chunk
+    return True
+
+
+def effective_timezone(profile, fixed_timezone, device_timezone, *, hosted=False):
+    if profile.get("follow_device_timezone"):
+        return timezone_for(device_timezone) or (None if hosted else system_timezone()) or fixed_timezone
+    return fixed_timezone
 
 
 def bar_label(category):
@@ -82,10 +111,10 @@ def validate_profile(profile):
         raise ValueError(_("配置须为对象"))
     if type(profile.get("schema_version", 1)) is not int or profile.get("schema_version", 1) != 1:
         raise ValueError(_("不支持此配置版本"))
-    try:
-        ZoneInfo(profile.get("timezone", "Asia/Hong_Kong"))
-    except (KeyError, TypeError, ValueError) as exc:
-        raise ValueError(_("时区名称无效")) from exc
+    if timezone_for(profile.get("timezone", "Asia/Hong_Kong")) is None:
+        raise ValueError(_("时区名称无效"))
+    if type(profile.get("follow_device_timezone", False)) is not bool:
+        raise ValueError(_("跟随设备时区须为布尔值"))
     if profile.get("week_starts_on", "monday") not in WEEKDAYS:
         raise ValueError(_("每周起始日无效"))
     categories = profile.get("categories")
@@ -194,8 +223,11 @@ def connect(path):
         raise ValueError(_("不能把原计时数据库作为 Personal OS 配置库"))
     with db:
         db.execute("CREATE TABLE IF NOT EXISTS profile_versions (id INTEGER PRIMARY KEY AUTOINCREMENT, profile_json TEXT NOT NULL, created_at TEXT NOT NULL)")
-        db.execute("CREATE TABLE IF NOT EXISTS manual_activities (id TEXT PRIMARY KEY, day TEXT NOT NULL, category TEXT NOT NULL, seconds INTEGER NOT NULL CHECK(seconds > 0), goal_ids_json TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS manual_activities (id TEXT PRIMARY KEY, day TEXT NOT NULL, category TEXT NOT NULL, seconds INTEGER NOT NULL CHECK(seconds > 0), goal_ids_json TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL, start_time TEXT)")
         db.execute("CREATE INDEX IF NOT EXISTS manual_activities_day ON manual_activities(day)")
+        manual_columns = {r[1] for r in db.execute("PRAGMA table_info(manual_activities)")}
+        if "start_time" not in manual_columns:
+            db.execute("ALTER TABLE manual_activities ADD COLUMN start_time TEXT")
         if version < SCHEMA_VERSION:
             # Setting it unconditionally would rewrite the file on every read-only request.
             db.execute("PRAGMA user_version=1")
@@ -216,7 +248,8 @@ def get_profile(db):
             category.setdefault("bar_label", bar_label(category))
         return result
     profile = json.loads(Path(__file__).with_name("initial_profile.json").read_text(encoding="utf-8"))
-    profile["timezone"] = local_timezone(profile["timezone"])
+    if zone := system_timezone():
+        profile["timezone"] = zone.key
     # A new user's plan is written in the interface language.
     profile["name"] = _(profile["name"])
     for item in profile["categories"] + profile["goals"] + profile["task_templates"]:
@@ -276,18 +309,82 @@ def save_profile(db, profile, before_commit=None):
     return profile
 
 
+def _manual_record(identity, day, category, seconds, goal_ids, start_time=None):
+    record = dict(id=identity, day=day, category=category, seconds=seconds,
+                  source="manual", precision="day", saved=True, goal_ids=goal_ids)
+    if start_time is not None:
+        record.update(start_time=start_time, end_time=_end_clock_time(start_time, seconds), precision="minute")
+    return record
+
+
 def list_manual_activities(db):
-    return [dict(id=r["id"], day=r["day"], category=r["category"], seconds=r["seconds"],
-                 source="manual", precision="day", saved=True,
-                 goal_ids=json.loads(r["goal_ids_json"]))
-            for r in db.execute("SELECT * FROM manual_activities ORDER BY day DESC, created_at DESC,id")]
+    return [_manual_record(r["id"], r["day"], r["category"], r["seconds"],
+                           json.loads(r["goal_ids_json"]), r["start_time"])
+            for r in db.execute("SELECT * FROM manual_activities ORDER BY day DESC, COALESCE(start_time, '') DESC, created_at DESC, id")]
 
 
-def add_manual_activity(db, payload):
+class OverlapConflictError(ValueError):
+    """Raised when a timed manual activity overlaps existing timed records."""
+
+    def __init__(self, message, conflicts):
+        super().__init__(message)
+        self.conflicts = conflicts
+
+
+def _clock_interval(day, start_time, seconds):
+    start = dt.datetime.fromisoformat(f"{day}T{start_time}:00")
+    return start, start + dt.timedelta(seconds=seconds)
+
+
+def find_overlapping_activities(day, start_time, seconds, existing_records):
+    """Return existing saved timed records whose [start, end) overlaps [start, start+seconds)."""
+    if not start_time or seconds <= 0:
+        return []
+    cand_start, cand_end = _clock_interval(day, start_time, seconds)
+    conflicts, seen = [], set()
+    for record in existing_records:
+        if not record.get("saved", True):
+            continue
+        other_start_str = record.get("start_time")
+        other_day = record.get("day")
+        other_seconds = record.get("seconds", 0)
+        if not isinstance(other_start_str, str) or not CLOCK_TIME_PATTERN.fullmatch(other_start_str):
+            continue
+        if not isinstance(other_day, str) or not isinstance(other_seconds, int) or other_seconds <= 0:
+            continue
+        identity = record.get("id")
+        if identity and identity in seen:
+            continue
+        if identity:
+            seen.add(identity)
+        try:
+            other_start, other_end = _clock_interval(other_day, other_start_str, other_seconds)
+        except ValueError:
+            continue
+        if cand_start < other_end and other_start < cand_end:
+            conflicts.append(dict(
+                id=identity or "",
+                day=other_day,
+                category=record.get("category", ""),
+                start_time=other_start_str,
+                end_time=record.get("end_time") or _end_clock_time(other_start_str, other_seconds),
+                seconds=other_seconds,
+                source=record.get("source", ""),
+            ))
+    conflicts.sort(key=lambda item: (item["day"], item["start_time"], item["id"]))
+    return conflicts
+
+
+def add_manual_activity(db, payload, existing_records=None):
     if not isinstance(payload, dict):
         raise ValueError(_("活动须为对象"))
     day = _date(payload.get("day"), _("活动日期")).isoformat()
     seconds = _integer(payload.get("seconds"), _("活动秒数"), 1, 86400)
+    raw_start = payload.get("start_time")
+    start_time = None if raw_start in (None, "") else _clock_time(raw_start, _("起始时间"))
+    allow_overlap = payload.get("allow_overlap", False)
+    if type(allow_overlap) is not bool:
+        raise ValueError(_("允许重合须为布尔值"))
     profile = get_profile(db)
     cats = {c["id"]: c for c in profile["categories"]}
     category = payload.get("category")
@@ -298,12 +395,26 @@ def add_manual_activity(db, payload):
     if not isinstance(goals, list) or any(not isinstance(g, str) or g not in known_goals for g in goals):
         raise ValueError(_("活动关联了不存在的目标"))
     goals = list(dict.fromkeys(goals))
+    if start_time is not None and not allow_overlap:
+        pool = list(existing_records or []) + list_manual_activities(db)
+        conflicts = find_overlapping_activities(day, start_time, seconds, pool)
+        if conflicts:
+            labels = [
+                f"{cats.get(item['category'], {}).get('name', item['category'])} {item['start_time']}–{item['end_time']}"
+                for item in conflicts[:2]
+            ]
+            summary = _("、").join(labels)
+            if len(conflicts) > 2:
+                summary = _("{summary} 等 {count} 条").format(summary=summary, count=len(conflicts))
+            raise OverlapConflictError(
+                _("时间段与已有记录重合：{summary}。请修改时间，或选择强制保存。").format(summary=summary),
+                conflicts,
+            )
     identity = "manual-" + uuid.uuid4().hex
     with db:
-        db.execute("INSERT INTO manual_activities(id,day,category,seconds,goal_ids_json,created_at) VALUES(?,?,?,?,?,?)",
-                   (identity, day, category, seconds, json.dumps(goals), _timestamp()))
-    return dict(id=identity, day=day, category=category, seconds=seconds, source="manual",
-                precision="day", saved=True, goal_ids=goals)
+        db.execute("INSERT INTO manual_activities(id,day,category,seconds,goal_ids_json,created_at,start_time) VALUES(?,?,?,?,?,?,?)",
+                   (identity, day, category, seconds, json.dumps(goals), _timestamp(), start_time))
+    return _manual_record(identity, day, category, seconds, goals, start_time)
 
 
 def delete_manual_activity(db, id):
@@ -390,6 +501,9 @@ def build_statistics(profile, activities, first, last, today):
         (records if raw.get("saved", True) else previews).append(record)
     by_day = {}
     category_seconds = {key: 0 for key in categories}
+    hourly_work = [0] * 24
+    timed_work_seconds = 0
+    untimed_work_seconds = 0
     current = start
     while current <= end:
         key = current.isoformat()
@@ -403,6 +517,16 @@ def build_statistics(profile, activities, first, last, today):
         category_seconds[category] = category_seconds.get(category, 0) + seconds
         if categories.get(category, {}).get("counts_as_work", False):
             day["work_seconds"] += seconds
+            if _add_hourly_seconds(hourly_work, record.get("start_time"), seconds):
+                timed_work_seconds += seconds
+            else:
+                untimed_work_seconds += seconds
+    work_periods = []
+    for period_id, start_hour, end_hour in WORK_PERIODS:
+        period_seconds = sum(hourly_work[start_hour:end_hour])
+        share = (period_seconds / timed_work_seconds) if timed_work_seconds else 0.0
+        work_periods.append(dict(id=period_id, start_hour=start_hour, end_hour=end_hour,
+                                 seconds=period_seconds, share=share))
     goals = [_goal_progress(g, records, categories, last, today) for g in profile.get("goals", [])
              if not g.get("archived", False)]
 
@@ -419,4 +543,8 @@ def build_statistics(profile, activities, first, last, today):
                 category_totals=[dict(id=key, name=categories.get(key, {}).get("name", key), seconds=value)
                                  for key, value in category_seconds.items()],
                 days=list(by_day.values()), goals=goals,
+                hourly_work=[dict(hour=hour, seconds=value) for hour, value in enumerate(hourly_work)],
+                work_periods=work_periods,
+                timed_work_seconds=timed_work_seconds,
+                untimed_work_seconds=untimed_work_seconds,
                 preview_seconds=sum(r["seconds"] for r in previews))

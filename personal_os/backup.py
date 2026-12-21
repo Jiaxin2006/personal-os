@@ -157,7 +157,8 @@ def restore_bundle(source, destination):
             db = t.connect(staged / 'legacy')
             try:
                 with db:
-                    state = t.load(db, 0, cache=staged / 'no-cache')
+                    timezone = t.timezone_for(profile.get('timezone', 'Asia/Hong_Kong'))
+                    state = t.load(db, 0, cache=staged / 'no-cache', timezone=timezone)
                     if t.running(state):
                         t.pause(state, max(state['anchor'], state['last_tick']))
                         db.execute('INSERT OR REPLACE INTO state(id,value) VALUES(1,?)', (json.dumps(state),))

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """One JSON request per local process. No server, account, or network required."""
 import datetime as dt
+from contextlib import contextmanager
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -12,7 +14,7 @@ from zoneinfo import ZoneInfo
 # The backend is shipped inside a signed .app; bytecode caches would modify it.
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from personal_os import backup, domain, legacy, reviews, timer_bridge
+from personal_os import backup, domain, hosted, legacy, reviews, timer_bridge
 from personal_os.i18n import _, restore_profile_labels, translate_snapshot
 
 
@@ -20,8 +22,12 @@ def has_ledger(path):
     return (path / 'focus.sqlite3').exists() or any(path.glob('focus_*.log'))
 
 
+def data_root():
+    return Path(os.environ.get('PERSONAL_OS_DATA_DIR', Path.home() / 'Library/Application Support/Personal OS')).expanduser()
+
+
 def paths():
-    root = Path(os.environ.get('PERSONAL_OS_DATA_DIR', Path.home() / 'Library/Application Support/Personal OS')).expanduser()
+    root = data_root()
     explicit = os.environ.get('SKETCHYBAR_DATA_DIR')
     source = Path(explicit).expanduser() if explicit else Path.home() / '.config/sketchybar/data'
     if not explicit and not has_ledger(source):
@@ -53,11 +59,11 @@ def week_bounds(profile, requested, today):
     return first.isoformat(), (first + dt.timedelta(days=6)).isoformat()
 
 
-def snapshot(db, profile, data, requested=None):
-    today = dt.datetime.now(ZoneInfo(profile['timezone'])).date().isoformat()
+def snapshot(db, profile, data, requested, *, now, timezone, history_timezone):
+    today = dt.datetime.fromtimestamp(now, timezone).date().isoformat()
     first, last = week_bounds(profile, requested, today)
     earliest = (dt.date.fromisoformat(first) - dt.timedelta(days=21)).isoformat()
-    records, timer, source = legacy.read_activities(data, earliest, last, int(time.time()))
+    records, timer, source = legacy.read_activities(data, earliest, last, now, history_timezone)
     all_records = records + domain.list_manual_activities(db)
     statistics = domain.build_statistics(profile, all_records, first, last, today)
     tasks = reviews.sync_occurrences(db, profile.get('task_templates', []), today)
@@ -67,7 +73,8 @@ def snapshot(db, profile, data, requested=None):
         end = start + dt.timedelta(days=6)
         stats = domain.build_statistics(profile, all_records, start.isoformat(), end.isoformat(), today)
         trends.append(dict(week_start=start.isoformat(), work_seconds=stats['work_seconds'], research_seconds=stats['research_seconds']))
-    return dict(profile=profile, today=today, week_start=first, week_end=last, statistics=statistics,
+    return dict(profile=profile, effective_timezone=timezone.key, today=today,
+                week_start=first, week_end=last, statistics=statistics,
                 timer=timer, activities=sorted([r for r in all_records if first <= r['day'] <= last],
                                                key=lambda r: (r['day'], r.get('start_time', ''), r['id']), reverse=True),
                 tasks=tasks, reviews=reviews.list_weekly_reviews(db), trends=trends, source=source)
@@ -99,7 +106,9 @@ def _mirror_categories(data, profile, refresh=True):
         raise ValueError(_('请先使用项目提供的备份与安装步骤升级共享计时插件，避免新类别与旧菜单栏不兼容。'))
     refresh = refresh and not os.environ.get('PERSONAL_OS_NO_BAR') and installed.exists()
     settings = Path(data) / 'personal-os-settings.json'
-    text = json.dumps({'timezone': profile['timezone'], 'archived_categories': [c['id'] for c in profile['categories'] if c.get('archived')]}, ensure_ascii=False)
+    text = json.dumps({'timezone': profile.get('timezone', 'Asia/Hong_Kong'),
+                       'follow_device_timezone': profile.get('follow_device_timezone', False),
+                       'archived_categories': [c['id'] for c in profile['categories'] if c.get('archived')]}, ensure_ascii=False)
     Path(data).mkdir(parents=True, exist_ok=True)
     settings_changed = False
     if not settings.exists() or settings.read_text(encoding='utf-8') != text:
@@ -114,23 +123,57 @@ def _mirror_categories(data, profile, refresh=True):
     return catalog_changed or settings_changed
 
 
+@contextmanager
+def workspace_lock():
+    # Desktop and companion processes also share the JSON mirrors and workspace pointer.
+    root = data_root()
+    root.mkdir(parents=True, exist_ok=True)
+    with (root / '.workspace.lock').open('a') as mutex:
+        fcntl.flock(mutex, fcntl.LOCK_EX)
+        yield
+
+
 def dispatch(request):
+    with workspace_lock():
+        return _dispatch(request)
+
+
+def _dispatch(request):
     if not isinstance(request, dict):
         raise ValueError(_('请求格式无效'))
     root, db_path, data = paths()
+    action = request.get('action', 'snapshot')
+    on_server = bool(os.environ.get('PERSONAL_OS_MOBILE_REQUEST'))
+    if not on_server:
+        connection = hosted.configuration(root)
+        if action == 'hosted_status':
+            return hosted.local_details(connection) if connection else {}
+        if action == 'hosted_connect':
+            if not connection:
+                today = dt.date.today().isoformat()
+                _records, active_timer, _source = legacy.read_activities(data, today, today, int(time.time()))
+                if active_timer['active']:
+                    raise ValueError(_('请先保存或丢弃当前计时，再切换到服务器。'))
+            return hosted.connect(root, request)
+        if connection:
+            return hosted.dispatch(connection, request)
+    if action == 'mobile_heartbeat' and not (data / 'focus.sqlite3').is_file():
+        return {'ok': True}
     db = domain.connect(db_path)
     try:
         reviews.initialize(db)
         profile = domain.get_profile(db)
-        os.environ['TZ'] = profile['timezone']
-        if hasattr(time, 'tzset'):
-            time.tzset()
-        action = request.get('action', 'snapshot')
-        today = dt.datetime.now(ZoneInfo(profile['timezone'])).date().isoformat()
+        history_timezone = ZoneInfo(profile.get('timezone', 'Asia/Hong_Kong'))
+        hosted_server = bool(os.environ.get('PERSONAL_OS_HOSTED_SERVER'))
+        device_timezone = request.get('device_timezone')
+        timezone = domain.effective_timezone(profile, history_timezone, device_timezone, hosted=hosted_server)
+        now = int(time.time())
+        today = dt.datetime.fromtimestamp(now, timezone).date().isoformat()
+        snapshot_options = dict(now=now, timezone=timezone, history_timezone=history_timezone)
         if action == 'snapshot':
             # Also catches added time from before the bar counted it, or from a restored backup.
             _mirror_manual(db, data)
-            return translate_snapshot(snapshot(db, profile, data, request.get('week_start')))
+            return translate_snapshot(snapshot(db, profile, data, request.get('week_start'), **snapshot_options))
         if action == 'save_profile':
             proposed = request['profile']
             reviews.validate_templates(proposed.get('task_templates', []))
@@ -158,19 +201,47 @@ def dispatch(request):
             if any(changed) and installed.exists() and not os.environ.get('PERSONAL_OS_NO_BAR'):
                 import subprocess
                 subprocess.run(['sketchybar', '--reload'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
-            reviews.sync_occurrences(db, profile.get('task_templates', []), today)
-        elif action == 'timer':
+            new_fixed_timezone = ZoneInfo(profile.get('timezone', 'Asia/Hong_Kong'))
+            new_timezone = domain.effective_timezone(profile, new_fixed_timezone, device_timezone, hosted=hosted_server)
+            reviews.sync_occurrences(db, profile.get('task_templates', []),
+                                     dt.datetime.fromtimestamp(now, new_timezone).date().isoformat())
+        elif action in ('timer', 'mobile_shortcut', 'mobile_heartbeat'):
+            if action == 'mobile_heartbeat':
+                _records, timer, _source = legacy.read_activities(data, today, today, now, history_timezone)
+                if not timer['running']:
+                    return {'ok': True}
+                command = 'tick'
+            else:
+                command = request['command']
             _mirror_categories(data, profile)
-            command = request['command']
             category = request.get('category')
-            if command in ('start', 'switch') and category:
-                active = {c['id'] for c in profile['categories'] if not c.get('archived')}
-                if category not in active:
-                    raise ValueError(_('不能开始已归档的类别'))
-            timer_bridge.command(data, command, category,
-                                 refresh=not os.environ.get('PERSONAL_OS_NO_BAR') and (data.parent / 'plugins/timer.py').exists())
+            active = [c['id'] for c in profile['categories'] if not c.get('archived')]
+            if (action == 'mobile_shortcut' or command in ('start', 'switch')) and category is not None and (
+                    not isinstance(category, str) or category not in active):
+                raise ValueError(_('不能开始已归档的类别'))
+            if action == 'mobile_shortcut':
+                command = {'start': 'shortcut_start', 'stop': 'stop', 'toggle': 'shortcut_toggle'}[command]
+            result = timer_bridge.command(data, command, category,
+                                          shortcut_categories=active,
+                                          report_state=action == 'mobile_shortcut',
+                                          continuous=hosted_server, timezone=timezone,
+                                          history_timezone=history_timezone,
+                                          refresh=not os.environ.get('PERSONAL_OS_NO_BAR') and (data.parent / 'plugins/timer.py').exists())
+            if action == 'mobile_shortcut':
+                return result
         elif action == 'add_activity':
-            domain.add_manual_activity(db, request)
+            existing_records = []
+            if request.get('start_time') and not request.get('allow_overlap'):
+                try:
+                    target_day = dt.date.fromisoformat(str(request.get('day')))
+                except ValueError:
+                    target_day = None
+                if target_day is not None:
+                    prev_day = (target_day - dt.timedelta(days=1)).isoformat()
+                    next_day = (target_day + dt.timedelta(days=1)).isoformat()
+                    timer_records, _timer, _source = legacy.read_activities(data, prev_day, next_day, now, history_timezone)
+                    existing_records = [r for r in timer_records if r.get('saved', True)]
+            domain.add_manual_activity(db, request, existing_records=existing_records)
             _mirror_manual(db, data)
         elif action == 'delete_activity':
             record = request.get('id')
@@ -186,18 +257,19 @@ def dispatch(request):
             reviews.sync_occurrences(db, profile.get('task_templates', []), today)
             reviews.update_occurrence(db, request['id'], request['status'], request.get('text', ''), today)
         elif action == 'save_review':
-            state = snapshot(db, profile, data, request['week_start'])
+            state = snapshot(db, profile, data, request['week_start'], **snapshot_options)
             reviews.save_weekly_review(db, state['week_start'], state['week_end'], request.get('text', ''),
                                        request.get('completed', False), state['statistics'], profile)
         elif action == 'export':
             reviews.sync_occurrences(db, profile.get('task_templates', []), today)
-            all_records, _timer, _source = legacy.read_activities(data, '0001-01-01', '9999-12-31', int(time.time()))
+            all_records, _timer, _source = legacy.read_activities(
+                data, '0001-01-01', '9999-12-31', now, history_timezone)
             return {'path': backup.export_bundle(db_path, data, profile,
                     all_records + domain.list_manual_activities(db), reviews.list_occurrences(db, today),
                     reviews.list_weekly_reviews(db), request['path'],
                     overwrite=request.get('overwrite') is True)}
         elif action == 'import':
-            _records, current, _source = legacy.read_activities(data, today, today, int(time.time()))
+            _records, current, _source = legacy.read_activities(data, today, today, now, history_timezone)
             if current['active']:
                 raise ValueError(_('请先保存或丢弃当前计时，再恢复备份'))
             destination = root / 'restores' / ('restore-' + str(time.time_ns()))
@@ -219,5 +291,11 @@ if __name__ == '__main__':
         result = dispatch(json.load(sys.stdin))
         print(json.dumps(result, ensure_ascii=False, allow_nan=False))
     except Exception as exc:
-        print(json.dumps({'error': str(exc)}, ensure_ascii=False))
+        error = {'error': str(exc)}
+        if isinstance(exc, domain.OverlapConflictError):
+            error['code'] = 'overlap_conflict'
+            error['conflicts'] = exc.conflicts
+        if os.environ.get('PERSONAL_OS_MOBILE_REQUEST') and isinstance(exc, (ValueError, KeyError, TypeError)):
+            error['_invalid_request'] = True
+        print(json.dumps(error, ensure_ascii=False))
         sys.exit(1)

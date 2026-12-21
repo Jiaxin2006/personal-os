@@ -1,0 +1,12 @@
+{
+  "id": "/",
+  "name": "Personal OS",
+  "short_name": "Personal OS",
+  "lang": "zh-Hans",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f4f1e9",
+  "theme_color": "#f4f1e9",
+  "icons": [{"src": "/icon.png", "sizes": "1024x1024", "type": "image/png", "purpose": "any"}]
+}

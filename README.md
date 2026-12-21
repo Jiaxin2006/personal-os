@@ -18,6 +18,12 @@
 | --- | --- |
 | [![每日开屏显示梵高《麦田与柏树》和杜甫《望岳》的诗句](docs/demo/opening-zh-Hans.jpg)](docs/demo/opening-zh-Hans.jpg) | [![周复盘显示本周统计、示例笔记和下一周的调整](docs/demo/review-zh-Hans.jpg)](docs/demo/review-zh-Hans.jpg) |
 
+### 每周目标达成分级庆祝动效
+
+本周目标达成后，总览与目标卡片会呈现正向达标与超额提示，并按目标级别自动触发不同庆祝动效（支持防重复打扰与点击 `✨` 随时重放）：**总工作投入**达成触发完整烟花（Fireworks），**达标天数**触发星轨灯火，**分类时长**触发丝瓣金箔，**建议投入范围**触发同心玉环（[下载 60fps 高清演示视频](docs/demo/celebrations.mp4)）。
+
+![Personal OS 每周目标达成四档庆祝动效实机演示：总工作投入烟花、星轨灯火、丝瓣金箔与同心玉环](docs/demo/celebrations.gif)
+
 ## 核心功能
 
 - **一键计时，随时补记**，在窗口或菜单栏记录活动，忘记开计时也能事后补上。
@@ -48,6 +54,8 @@ SwiftUI 应用通过本地 Python 进程和 SQLite 运行。构建时会下载�
 - [使用、构建与本机画库](docs/usage.md)
 - [模块和接口](docs/agent-contract.md)
 - [开发与架构资料](docs/README.md)
+
+[iPhone 安装、同步和锁屏计时](docs/mobile.md)
 
 ### 可选的 SketchyBar 联动
 

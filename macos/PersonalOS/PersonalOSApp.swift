@@ -78,6 +78,7 @@ extension Dictionary where Key == String, Value == Any {
 struct MainView: View {
     @EnvironmentObject var model: AppModel
     @State private var selection: String? = ProcessInfo.processInfo.environment["PERSONAL_OS_SMOKE_PAGE"] ?? "dashboard"
+    @State private var reviewDraft = WeeklyReviewDraft()
     @AppStorage("dailySplashEnabled") private var splashEnabled = true
     @AppStorage("lastSplashDay") private var lastSplashDay = ""
     var body: some View {
@@ -109,7 +110,7 @@ struct MainView: View {
                 Group {
                     switch selection {
                     case "time": TimePage()
-                    case "review": ReviewPage()
+                    case "review": ReviewPage(draft: $reviewDraft)
                     case "settings": SettingsPage()
                     default: DashboardPage()
                     }
@@ -136,9 +137,16 @@ struct MainView: View {
         }
         .toolbar(model.showingSplash ? .hidden : .visible, for: .windowToolbar)
         .overlay {
+            if let celebration = model.activeCelebration, !model.showingSplash {
+                CelebrationOverlay(celebration: celebration) { model.dismissCelebration() }
+                    .transition(.opacity)
+            }
             if model.showingSplash, let inspiration = model.inspiration {
-                DailySplash(inspiration: inspiration) { withAnimation(.easeIn(duration: 0.25)) { model.showingSplash = false } }
-                    .ignoresSafeArea().transition(.opacity)
+                DailySplash(inspiration: inspiration) {
+                    withAnimation(.easeIn(duration: 0.25)) { model.showingSplash = false }
+                    model.evaluateGoalCelebrations()
+                }
+                .ignoresSafeArea().transition(.opacity)
             }
         }
         .onAppear(perform: considerSplash)

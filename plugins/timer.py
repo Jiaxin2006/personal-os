@@ -9,10 +9,14 @@ import sqlite3
 import subprocess
 import sys
 import time
+from zoneinfo import ZoneInfo
 
 DEFAULT_CATEGORIES = {'research': 'Research', 'course': 'Study', 'social': 'Service', 'reading': 'Reading', 'uncategorized': 'Untagged'}
-PERSONAL_OS_TIMER_API = 3
+PERSONAL_OS_TIMER_API = 4
 CLOSE_EVENTS = {'mouse.exited.global', 'space_change', 'display_change', 'front_app_switched'}
+SCREEN_UNLOCKED = 'timer_screen_unlocked'
+BAR_TIMEOUT = 2
+HEARTBEAT_TIMEOUT = 60
 POMO = 25 * 60
 CONFIG = Path(os.environ.get('CONFIG_DIR', Path.home() / '.config/sketchybar'))
 DATA = Path(os.environ.get('SKETCHYBAR_DATA_DIR', CONFIG / 'data'))
@@ -31,7 +35,7 @@ def category_labels(data=DATA):
     return labels
 
 
-CATEGORIES = category_labels()
+CATEGORIES = dict(DEFAULT_CATEGORIES)
 
 
 def archived_categories(data=DATA):
@@ -41,18 +45,31 @@ def archived_categories(data=DATA):
         return set()
 
 
-def configure_timezone(data=DATA):
+def timezone_for(name):
+    if not isinstance(name, str) or not 0 < len(name) <= 128:
+        return None
     try:
-        from zoneinfo import ZoneInfo
-        zone = json.loads((data / 'personal-os-settings.json').read_text(encoding='utf-8'))['timezone']
-        ZoneInfo(zone)
-        os.environ['TZ'] = zone
-        time.tzset()
+        return ZoneInfo(name)
     except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def system_timezone():
+    localtime = os.path.realpath('/etc/localtime').partition('/zoneinfo/')[2]
+    return timezone_for(os.environ.get('TZ')) or timezone_for(localtime)
+
+
+def timer_timezones(data=DATA):
+    try:
+        settings = json.loads((data / 'personal-os-settings.json').read_text(encoding='utf-8'))
+        fixed = timezone_for(settings.get('timezone'))
+        if settings.get('follow_device_timezone') is True:
+            return system_timezone() or fixed, fixed
+        if fixed is not None:
+            return fixed, fixed
+    except (OSError, ValueError, AttributeError):
         pass
-
-
-configure_timezone()
+    return system_timezone(), None
 
 
 def fresh(category='research'):
@@ -60,19 +77,19 @@ def fresh(category='research'):
                 last_tick=0, pending=[], notified=False)
 
 
-def split_interval(start, end, category):
+def split_interval(start, end, category, timezone=None):
     """Split actual working intervals at local midnight, including DST days."""
     rows = []
     while start < end:
-        date = dt.datetime.fromtimestamp(start).date()
-        midnight = int(dt.datetime.combine(date + dt.timedelta(days=1), dt.time()).timestamp())
+        date = dt.datetime.fromtimestamp(start, timezone).date()
+        midnight = int(dt.datetime.combine(date + dt.timedelta(days=1), dt.time(), timezone).timestamp())
         stop = min(end, midnight)
         rows.append([date.isoformat(), category, stop - start])
         start = stop
     return rows
 
 
-def migrate(now, cache):
+def migrate(now, cache, timezone=None):
     state = fresh()
     try:
         mode, accum, anchor, meta = (cache / 'timer_state').read_text().split()
@@ -87,7 +104,7 @@ def migrate(now, cache):
             state['notified'] = True
         # Old accumulated/paused time has no interval dates; retain on migration day.
         if state['elapsed']:
-            state['pending'] = [[dt.datetime.fromtimestamp(now).date().isoformat(),
+            state['pending'] = [[dt.datetime.fromtimestamp(now, timezone).date().isoformat(),
                                  'uncategorized', state['elapsed']]]
         try:
             state['last_tick'] = int((cache / 'timer_last_tick').read_text())
@@ -101,21 +118,25 @@ def migrate(now, cache):
 def connect(data=DATA):
     data.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(data / 'focus.sqlite3', timeout=15)
-    db.execute('CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, value TEXT NOT NULL)')
-    db.execute('CREATE TABLE IF NOT EXISTS sessions (id INTEGER PRIMARY KEY, day TEXT NOT NULL, category TEXT NOT NULL, seconds INTEGER NOT NULL)')
-    db.execute('CREATE TABLE IF NOT EXISTS discarded_sessions (id INTEGER PRIMARY KEY, discarded_at INTEGER NOT NULL, state_json TEXT NOT NULL, restored_at INTEGER)')
-    # Clock times arrived with API 2; older rows keep NULL and show only their day total.
-    columns = {row[1] for row in db.execute('PRAGMA table_info(sessions)')}
-    for column in ('started_at', 'ended_at'):
-        if column not in columns:
-            db.execute(f'ALTER TABLE sessions ADD COLUMN {column} INTEGER')
-    db.execute('CREATE TABLE IF NOT EXISTS deleted_sessions (id INTEGER PRIMARY KEY, deleted_at INTEGER NOT NULL, row_json TEXT NOT NULL)')
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        db.execute('CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, value TEXT NOT NULL)')
+        db.execute('CREATE TABLE IF NOT EXISTS sessions (id INTEGER PRIMARY KEY, day TEXT NOT NULL, category TEXT NOT NULL, seconds INTEGER NOT NULL)')
+        db.execute('CREATE TABLE IF NOT EXISTS discarded_sessions (id INTEGER PRIMARY KEY, discarded_at INTEGER NOT NULL, state_json TEXT NOT NULL, restored_at INTEGER)')
+        columns = {row[1] for row in db.execute('PRAGMA table_info(sessions)')}
+        for column, kind in (('started_at', 'INTEGER'), ('ended_at', 'INTEGER'), ('timezone', 'TEXT')):
+            if column not in columns:
+                db.execute(f'ALTER TABLE sessions ADD COLUMN {column} {kind}')
+        db.execute('CREATE TABLE IF NOT EXISTS deleted_sessions (id INTEGER PRIMARY KEY, deleted_at INTEGER NOT NULL, row_json TEXT NOT NULL)')
     return db
 
 
-def load(db, now, cache=CACHE):
+def load(db, now, cache=CACHE, timezone=None):
     row = db.execute('SELECT value FROM state WHERE id=1').fetchone()
-    return json.loads(row[0]) if row else migrate(now, cache)
+    state = json.loads(row[0]) if row else migrate(now, cache, timezone)
+    if state['mode'] != 'idle' and not state.get('timezone') and timezone is not None:
+        state['timezone'] = timezone.key
+    return state
 
 
 def running(state):
@@ -125,7 +146,7 @@ def running(state):
 def settle(state, now):
     if running(state):
         end = max(state['anchor'], now)
-        pieces = split_interval(state['anchor'], end, state['category'])
+        pieces = split_interval(state['anchor'], end, state['category'], timezone_for(state.get('timezone')))
         # First start and last end per day, so a saved record can show its clock times.
         spans, cursor = state.setdefault('spans', {}), state['anchor']
         for day, _, seconds in pieces:
@@ -153,8 +174,9 @@ def write_session(db, state):
     for day, _, seconds in state['pending']:
         totals[day] = totals.get(day, 0) + seconds
     spans = state.get('spans', {})
-    db.executemany('INSERT INTO sessions(day,category,seconds,started_at,ended_at) VALUES(?,?,?,?,?)',
-                   [(day, state['category'], sec, *spans.get(day, (None, None))) for day, sec in totals.items() if sec > 0])
+    db.executemany('INSERT INTO sessions(day,category,seconds,started_at,ended_at,timezone) VALUES(?,?,?,?,?,?)',
+                   [(day, state['category'], sec, *spans.get(day, (None, None)), state.get('timezone'))
+                    for day, sec in totals.items() if sec > 0])
 
 
 def reset(state):
@@ -190,11 +212,11 @@ def restore_last_discarded(db, now):
 
 def delete_session(db, session_id, now):
     """Remove one saved record; a copy stays in deleted_sessions."""
-    row = db.execute('SELECT id,day,category,seconds,started_at,ended_at FROM sessions WHERE id=?', (session_id,)).fetchone()
+    row = db.execute('SELECT id,day,category,seconds,started_at,ended_at,timezone FROM sessions WHERE id=?', (session_id,)).fetchone()
     if not row:
         return False
     db.execute('INSERT INTO deleted_sessions(deleted_at,row_json) VALUES(?,?)',
-               (now, json.dumps(dict(zip(('id', 'day', 'category', 'seconds', 'started_at', 'ended_at'), row)))))
+               (now, json.dumps(dict(zip(('id', 'day', 'category', 'seconds', 'started_at', 'ended_at', 'timezone'), row)))))
     db.execute('DELETE FROM sessions WHERE id=?', (session_id,))
     return True
 
@@ -204,7 +226,38 @@ def lid_closed(ioreg):
     return '"AppleClamshellState" = Yes' in ioreg and '"AppleClamshellCausesSleep" = Yes' in ioreg
 
 
-def transition(db, state, now, name, sender, button='left', closed=False):
+def system_output(*args):
+    try:
+        return subprocess.check_output(args, text=True, timeout=1)
+    except (OSError, subprocess.SubprocessError):
+        return ''
+
+
+def timer_event(db, name, sender, button, timezone, fixed_timezone):
+    # System queries such as ioreg can stall while the display is waking up.
+    # Read the current mode first and do those queries outside the write transaction.
+    boot_time = None
+    closed = False
+    if sender not in ('system_will_sleep', 'system_woke'):
+        recent = load(db, int(time.time()), timezone=fixed_timezone or timezone)
+        if running(recent):
+            boot = re.search(r'sec = (\d+)', system_output('sysctl', '-n', 'kern.boottime'))
+            boot_time = int(boot[1]) if boot else None
+            if boot_time is None or not recent['last_tick'] or recent['last_tick'] >= boot_time:
+                closed = lid_closed(system_output('ioreg', '-r', '-k', 'AppleClamshellState', '-d', '1'))
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        now = int(time.time())
+        state = load(db, now, timezone=fixed_timezone or timezone)
+        last_tick = state['last_tick']
+        if running(state) and last_tick and (
+                (boot_time and last_tick < boot_time) or now - last_tick > HEARTBEAT_TIMEOUT):
+            pause(state, max(state['anchor'], last_tick))
+        saved, sound = transition(db, state, now, name, sender, button, closed, timezone)
+    return saved, sound
+
+
+def transition(db, state, now, name, sender, button='left', closed=False, timezone=None):
     """Return (refresh_focus, sound). State/history changes commit together."""
     saved = False
     # Wake must be processed before clicks/ticks so sleep cannot enter the ledger.
@@ -228,7 +281,8 @@ def transition(db, state, now, name, sender, button='left', closed=False):
             category = state['category']
             state.clear()
             state.update(fresh(category))
-            state.update(mode='down' if button == 'right' else 'up', anchor=now)
+            state.update(mode='down' if button == 'right' else 'up', anchor=now,
+                         timezone=timezone.key if timezone is not None else None)
         elif mode.endswith('_paused'):
             if button == 'left':
                 state.update(mode=mode.removesuffix('_paused'), anchor=now)
@@ -282,8 +336,8 @@ def manual_rows(data, first, last):
     return result
 
 
-def rows(db, state, now, data=DATA, live=True):
-    today = dt.datetime.fromtimestamp(now).date()
+def rows(db, state, now, data=DATA, live=True, timezone=None):
+    today = dt.datetime.fromtimestamp(now, timezone).date()
     monday = today - dt.timedelta(days=today.weekday())
     result = list(legacy_rows(data, monday, today))
     result.extend(manual_rows(data, monday, today))
@@ -292,15 +346,16 @@ def rows(db, state, now, data=DATA, live=True):
     if live:
         result.extend((day, state['category'], sec) for day, _, sec in state['pending'])
         if running(state):
-            result.extend(split_interval(state['anchor'], now, state['category']))
+            session_zone = timezone_for(state.get('timezone')) or timezone
+            result.extend(split_interval(state['anchor'], now, state['category'], session_zone))
     return result
 
 
-def stats(db, state, now, data=DATA):
-    today = dt.datetime.fromtimestamp(now).date()
+def stats(db, state, now, data=DATA, timezone=None):
+    today = dt.datetime.fromtimestamp(now, timezone).date()
     monday = today - dt.timedelta(days=today.weekday())
     totals = {period: {cat: 0 for cat in CATEGORIES} for period in ('day', 'week')}
-    for day, category, seconds in rows(db, state, now, data):
+    for day, category, seconds in rows(db, state, now, data, timezone=timezone):
         cat = category if category in CATEGORIES else 'uncategorized'
         if monday.isoformat() <= day <= today.isoformat():
             totals['week'][cat] += seconds
@@ -322,10 +377,10 @@ def human(seconds):
 
 
 def bar(*args):
-    subprocess.run(['sketchybar', *args], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(['sketchybar', *args], check=True, stdout=subprocess.DEVNULL, timeout=BAR_TIMEOUT)
 
 
-def render_timer(state, now):
+def render_timer(state, now, *, close_popups=False):
     mode = state['mode']
     elapsed = total_elapsed(state, now)
     if mode.startswith('down'):
@@ -345,12 +400,28 @@ def render_timer(state, now):
         args += ['--set', f'timer_category.{category}',
                  'icon.drawing=off',
                  f'background.drawing={"on" if category == state["category"] else "off"}']
+    if close_popups:
+        args += ['--set', 'timer_category', 'popup.drawing=off',
+                 '--set', 'focus', 'popup.drawing=off', 'update_freq=0']
     bar(*args)
 
 
-def render_stats(db, state, now, sender):
-    totals = stats(db, state, now)
-    today = dt.datetime.fromtimestamp(now).date()
+def refresh_after_wake(db, timezone=None):
+    for delay in (0, 1):
+        if delay:
+            time.sleep(delay)
+        now = int(time.time())
+        try:
+            render_timer(load(db, now, timezone=timezone), now, close_popups=True)
+            return
+        except (OSError, subprocess.SubprocessError):
+            if delay:
+                raise
+
+
+def render_stats(db, state, now, sender, timezone=None):
+    totals = stats(db, state, now, timezone=timezone)
+    today = dt.datetime.fromtimestamp(now, timezone).date()
     monday = today - dt.timedelta(days=today.weekday())
     args = []
     for period, title in [('day', f'Today · {today:%m/%d}'),
@@ -372,16 +443,16 @@ def render_stats(db, state, now, sender):
              f'label.color={discard_color}']
     if sender == 'mouse.clicked':
         bar('--set', 'timer_category', 'popup.drawing=off')
-        current = json.loads(subprocess.check_output(['sketchybar', '--query', 'focus']))
+        current = json.loads(subprocess.check_output(['sketchybar', '--query', 'focus'], timeout=BAR_TIMEOUT))
         drawing = current.get('popup', {}).get('drawing', 'off')
         opened = drawing not in ('on', True)
         args += ['--set', 'focus', f'popup.drawing={"on" if opened else "off"}', f'update_freq={10 if opened else 0}']
-    elif sender in CLOSE_EVENTS:
-        args += ['--set', 'focus', 'popup.drawing=off', 'update_freq=0']
     bar(*args)
 
 
 def main():
+    global CATEGORIES
+    CATEGORIES = category_labels()
     action = sys.argv[1] if len(sys.argv) > 1 else 'event'
     if action in ('categories', 'picker-categories'):
         for category, label in CATEGORIES.items():
@@ -390,48 +461,47 @@ def main():
             print(category + '\t' + label)
         return
     name, sender = os.environ.get('NAME', ''), os.environ.get('SENDER', '')
+    if action == 'stats' and sender in CLOSE_EVENTS:
+        return bar('--set', 'focus', 'popup.drawing=off', 'update_freq=0')
+    if action == 'event' and name == 'timer_category':
+        if sender in CLOSE_EVENTS:
+            return bar('--set', 'timer_category', 'popup.drawing=off')
+        if sender == 'mouse.clicked':
+            return bar('--set', 'focus', 'popup.drawing=off', 'update_freq=0',
+                       '--set', 'timer_category', 'popup.drawing=toggle')
+
     saved = sound = False
     db = connect()
-    with db:
-        db.execute('BEGIN IMMEDIATE')
-        now = int(time.time())
-        state = load(db, now)
-        if action == 'event':
-            # Durable state can outlive a reboot; never credit the powered-off gap.
-            if running(state) and state['last_tick']:
-                boot = subprocess.check_output(['sysctl', '-n', 'kern.boottime'], text=True)
-                match = re.search(r'sec = (\d+)', boot)
-                if match and state['last_tick'] < int(match[1]):
-                    pause(state, max(state['anchor'], state['last_tick']))
-            closed = False
-            if running(state) and sender != 'system_woke':
-                result = subprocess.run(['ioreg', '-r', '-k', 'AppleClamshellState', '-d', '1'], capture_output=True, text=True)
-                closed = lid_closed(result.stdout)
-            saved, sound = transition(db, state, now, name, sender, os.environ.get('BUTTON', 'left'), closed)
-        if action == 'durations':
-            today = dt.datetime.fromtimestamp(now).date().isoformat()
-            for day, _, sec in rows(db, state, now, live=False):
-                if day == today:
-                    print(sec)
-            return
-    if action == 'stats':
-        render_stats(db, state, now, sender)
-    else:
-        render_timer(state, now)
-        if name == 'timer_category' and (sender == 'mouse.clicked' or sender in CLOSE_EVENTS):
-            if sender == 'mouse.clicked':
+    try:
+        timezone, fixed_timezone = timer_timezones()
+        if action == 'event' and sender != SCREEN_UNLOCKED:
+            saved, sound = timer_event(db, name, sender, os.environ.get('BUTTON', 'left'), timezone, fixed_timezone)
+        if action == 'event' and sender in ('system_woke', SCREEN_UNLOCKED):
+            refresh_after_wake(db, fixed_timezone or timezone)
+        else:
+            now = int(time.time())
+            state = load(db, now, timezone=fixed_timezone or timezone)
+            if action == 'durations':
+                today = dt.datetime.fromtimestamp(now, timezone).date().isoformat()
+                for day, _, sec in rows(db, state, now, live=False, timezone=timezone):
+                    if day == today:
+                        print(sec)
+                return
+            if action == 'stats':
+                return render_stats(db, state, now, sender, timezone)
+
+            render_timer(state, now)
+            if name.startswith('timer_category.'):
+                bar('--set', 'timer_category', 'popup.drawing=off')
+            if name in ('focus.discard', 'focus.restore'):
                 bar('--set', 'focus', 'popup.drawing=off', 'update_freq=0')
-            bar('--set', 'timer_category', f'popup.drawing={"toggle" if sender == "mouse.clicked" else "off"}')
-        elif name.startswith('timer_category.'):
-            bar('--set', 'timer_category', 'popup.drawing=off')
-        if name in ('focus.discard', 'focus.restore'):
-            bar('--set', 'focus', 'popup.drawing=off', 'update_freq=0')
         if saved:
             env = dict(os.environ, NAME='focus', SENDER='timer_saved')
-            subprocess.run([str(CONFIG / 'plugins/focus.sh')], env=env, check=True)
+            subprocess.run([str(CONFIG / 'plugins/focus.sh')], env=env, check=True, timeout=10)
         if sound:
             subprocess.Popen(['afplay', '/System/Library/Sounds/Glass.aiff'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    db.close()
+    finally:
+        db.close()
 
 
 if __name__ == '__main__':

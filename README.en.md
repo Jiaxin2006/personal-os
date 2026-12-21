@@ -18,6 +18,12 @@ The overview puts weekly hours, qualifying days, and goal progress on one screen
 | --- | --- |
 | [![Daily opening with Van Gogh's Wheat Field with Cypresses and a translated seasonal poem](docs/demo/opening-en.jpg)](docs/demo/opening-en.jpg) | [![Weekly review with sample notes and a plan for the following week](docs/demo/review-en.jpg)](docs/demo/review-en.jpg) |
 
+### Tiered Weekly Goal Celebrations
+
+When weekly goals are reached, the overview and goal cards switch to warm achieved/over-target copy and play a distinct celebration per goal tier (deduplicated per week, and replayable anytime via `✨`): full **Fireworks** for Total Work, **Constellation & Lantern Motes** for qualifying days, **Silk Petals & Gold Leaf** for category duration, and **Harmony Rings** for time-range goals ([watch 60fps HD video](docs/demo/celebrations.mp4)).
+
+![Personal OS tiered weekly goal celebrations: Fireworks, Constellation, Silk Petals, and Harmony Rings](docs/demo/celebrations.gif)
+
 ## Highlights
 
 - **Track time and fill in gaps** with a timer in the window or menu bar and manual entries for anything you missed.
@@ -47,6 +53,8 @@ The SwiftUI app runs its Python and SQLite backend locally. The build downloads 
 
 - [Usage, build instructions, and local gallery (Chinese)](docs/usage.md)
 - [Components and interfaces (Chinese)](docs/agent-contract.md)
+
+[Install the iPhone companion and set up timer shortcuts (Chinese)](docs/mobile.md)
 
 ### Optional SketchyBar integration
 

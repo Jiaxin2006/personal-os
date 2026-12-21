@@ -15,7 +15,7 @@ import unittest
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
-from personal_os import timer_bridge
+from personal_os import cli, timer_bridge
 
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -65,7 +65,7 @@ class PersonalCLIIntegrationTests(unittest.TestCase):
         # for the entire call so even that read cannot touch real personal data.
         original_tz = os.environ.get('TZ')
         try:
-            with patch.dict(os.environ, self.env):
+            with patch.dict(os.environ, self.env), patch.object(timer_bridge, '_boot_time', return_value=1):
                 if hasattr(time, 'tzset'):
                     time.tzset()
                 return timer_bridge.command(self.source, command, category=category,
@@ -79,7 +79,7 @@ class PersonalCLIIntegrationTests(unittest.TestCase):
                 time.tzset()
 
     def seed_legacy(self):
-        with patch.dict(os.environ, self.env):
+        with patch.dict(os.environ, self.env), patch.object(timer_bridge, '_boot_time', return_value=1):
             engine = timer_bridge.engine(self.source)
             db = engine.connect(self.source)
             try:
@@ -251,6 +251,31 @@ class PersonalCLIIntegrationTests(unittest.TestCase):
         self.request({'action': 'delete_activity', 'id': record['id']}, succeeds=False)
         self.request({'action': 'delete_activity', 'id': old['id']}, succeeds=False)
 
+    def test_timer_keeps_its_start_zone_when_another_device_saves_at_midnight(self):
+        start = int(dt.datetime(2026, 12, 2, 23, 59, tzinfo=ZoneInfo('Europe/Berlin')).timestamp())
+        profile = dict(self.snapshot()['profile'], timezone='Asia/Hong_Kong', follow_device_timezone=True)
+        self.request({'action': 'save_profile', 'profile': profile})
+
+        with patch.dict(os.environ, self.env), patch.object(timer_bridge, '_boot_time', return_value=1):
+            with patch.object(cli.time, 'time', return_value=start):
+                cli.dispatch({'action': 'timer', 'command': 'start', 'category': 'research',
+                              'device_timezone': 'Europe/Berlin'})
+
+            with patch.object(cli.time, 'time', return_value=start + 120):
+                visit = {'action': 'snapshot', 'device_timezone': 'America/New_York'}
+                preview = cli.dispatch(visit)
+                self.assertEqual((preview['today'], preview['effective_timezone']), ('2026-12-02', 'America/New_York'))
+                self.assertEqual([(a['day'], a['seconds']) for a in preview['activities']],
+                                 [('2026-12-03', 60), ('2026-12-02', 60)])
+                cli.dispatch({'action': 'timer', 'command': 'stop', 'device_timezone': 'America/New_York'})
+                saved = cli.dispatch(visit)['activities']
+                self.assertEqual([(a['day'], a['seconds'], a['start_time'], a['end_time']) for a in saved],
+                                 [('2026-12-03', 60, '00:00', '00:01'),
+                                  ('2026-12-02', 60, '23:59', '00:00')])
+                fallback = cli.dispatch({'action': 'snapshot'})
+                self.assertEqual(fallback['effective_timezone'], 'Asia/Hong_Kong')
+                self.assertEqual(fallback['activities'], saved)
+
     def test_added_time_is_shared_with_the_status_bar(self):
         mirror = self.source / 'personal-os-manual.json'
         self.request({'action': 'add_activity', 'day': self.today, 'category': 'reading', 'seconds': 1800})
@@ -418,6 +443,29 @@ class PersonalCLIIntegrationTests(unittest.TestCase):
         self.request({'action': 'import', 'path': str(bundle)}, succeeds=False)
         self.assertFalse((self.app_data / 'workspace.json').exists())
         self.assertTrue(self.snapshot()['timer']['active'])
+
+    def test_manual_activity_start_time_sorts_and_populates_hourly_work(self):
+        self.request({'action': 'add_activity', 'day': self.today, 'category': 'research', 'seconds': 1800})
+        self.request({'action': 'add_activity', 'day': self.today, 'category': 'research', 'seconds': 3600, 'start_time': '09:00'})
+        self.request({'action': 'add_activity', 'day': self.today, 'category': 'course', 'seconds': 3600, 'start_time': '14:00'})
+        state = self.snapshot()
+        today_records = [item for item in state['activities'] if item['day'] == self.today]
+        self.assertEqual([item.get('start_time') for item in today_records], ['14:00', '09:00', None])
+        self.assertEqual(today_records[0]['end_time'], '15:00')
+        hourly = {item['hour']: item['seconds'] for item in state['statistics']['hourly_work']}
+        self.assertEqual(hourly[14], 3600)
+        self.assertEqual(hourly[9], 3600)
+        self.assertEqual(state['statistics']['timed_work_seconds'], 7200)
+        self.assertEqual(state['statistics']['untimed_work_seconds'], 1800)
+        # Overlapping manual add returns code=overlap_conflict unless allow_overlap=True.
+        conflict = self.request({'action': 'add_activity', 'day': self.today, 'category': 'reading',
+                                 'seconds': 1800, 'start_time': '14:30'}, succeeds=False)
+        self.assertEqual(conflict['code'], 'overlap_conflict')
+        self.assertEqual(len(conflict['conflicts']), 1)
+        self.request({'action': 'add_activity', 'day': self.today, 'category': 'reading',
+                      'seconds': 1800, 'start_time': '14:30', 'allow_overlap': True})
+        after = [item for item in self.snapshot()['activities'] if item['day'] == self.today]
+        self.assertEqual([item.get('start_time') for item in after], ['14:30', '14:00', '09:00', None])
 
 
 if __name__ == '__main__':

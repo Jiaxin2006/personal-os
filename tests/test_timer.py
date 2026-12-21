@@ -69,6 +69,13 @@ class TimerTests(unittest.TestCase):
         self.assertEqual(list(self.db.execute('SELECT day,seconds FROM sessions')),
                          [('2026-09-13', 60), ('2026-09-14', 60)])
 
+    def test_explicit_zone_splits_at_local_midnight_on_a_short_day(self):
+        zone = t.timezone_for('Europe/Berlin')
+        start = int(dt.datetime(2026, 3, 29, tzinfo=zone).timestamp())
+        end = int(dt.datetime(2026, 3, 30, 0, 1, tzinfo=zone).timestamp())
+        self.assertEqual(t.split_interval(start, end, 'research', zone),
+                         [['2026-03-29', 'research', 23 * 3600], ['2026-03-30', 'research', 60]])
+
     def test_pause_across_midnight_excludes_gap(self):
         self.now = stamp('2026-09-14T23:58:00')
         self.event(0)

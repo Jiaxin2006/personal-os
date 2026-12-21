@@ -218,10 +218,89 @@ class DomainTests(unittest.TestCase):
         for record in [dict(day="not-a-date", category="reading", seconds=10),
                        dict(day=FIRST, category="reading", seconds=-10),
                        dict(day=FIRST, category="missing", seconds=10),
-                       dict(day=FIRST, category="reading", seconds=10, goal_ids=["missing"])]:
+                       dict(day=FIRST, category="reading", seconds=10, goal_ids=["missing"]),
+                       dict(day=FIRST, category="research", seconds=600, start_time="24:00"),
+                       dict(day=FIRST, category="research", seconds=600, start_time="14:60"),
+                       dict(day=FIRST, category="research", seconds=600, start_time="9:00"),
+                       dict(day=FIRST, category="research", seconds=600, start_time=1400)]:
             with self.subTest(record=record), self.assertRaises(ValueError):
                 d.add_manual_activity(self.db, record)
         self.assertEqual(d.list_manual_activities(self.db), [])
+
+    def test_manual_activity_start_time_persists_sorts_and_migrates(self):
+        untimed = d.add_manual_activity(self.db, dict(day=FIRST, category="research", seconds=1800))
+        morning = d.add_manual_activity(self.db, dict(day=FIRST, category="research", seconds=3600, start_time="09:30"))
+        afternoon = d.add_manual_activity(self.db, dict(day=FIRST, category="course", seconds=5400, start_time="14:00"))
+        self.assertEqual(morning["start_time"], "09:30")
+        self.assertEqual(morning["end_time"], "10:30")
+        self.assertEqual(morning["precision"], "minute")
+        self.assertEqual(afternoon["start_time"], "14:00")
+        self.assertEqual(afternoon["end_time"], "15:30")
+        self.assertNotIn("start_time", untimed)
+        listed = d.list_manual_activities(self.db)
+        self.assertEqual([item["id"] for item in listed], [afternoon["id"], morning["id"], untimed["id"]])
+
+        # Legacy app database created before start_time column existed upgrades cleanly.
+        legacy_app = Path(self.temp.name) / "legacy_app.sqlite3"
+        with sqlite3.connect(legacy_app) as raw:
+            raw.execute("CREATE TABLE profile_versions (id INTEGER PRIMARY KEY AUTOINCREMENT, profile_json TEXT NOT NULL, created_at TEXT NOT NULL)")
+            raw.execute("CREATE TABLE manual_activities (id TEXT PRIMARY KEY, day TEXT NOT NULL, category TEXT NOT NULL, seconds INTEGER NOT NULL CHECK(seconds > 0), goal_ids_json TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL)")
+            raw.execute("INSERT INTO manual_activities VALUES('manual-old', ?, 'research', 1200, '[]', '2026-11-02T00:00:00+00:00')", (FIRST,))
+            raw.execute("PRAGMA user_version=1")
+        migrated = d.connect(legacy_app)
+        try:
+            items = d.list_manual_activities(migrated)
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0]["id"], "manual-old")
+            self.assertNotIn("start_time", items[0])
+            added = d.add_manual_activity(migrated, dict(day=FIRST, category="research", seconds=900, start_time="14:00"))
+            self.assertEqual(added["end_time"], "14:15")
+        finally:
+            migrated.close()
+
+    def test_hourly_work_statistics_distributes_timed_work_and_tracks_untimed(self):
+        records = [
+            activity(FIRST, "research", 5400, start_time="14:30"),   # 30m in 14h, 60m in 15h (afternoon)
+            activity(FIRST, "course", 3600, start_time="23:30"),     # 30m in 23h (evening), 30m in 0h (night)
+            activity(FIRST, "reading", 3600, start_time="09:00"),    # not work, excluded
+            activity(FIRST, "research", 1800),                       # untimed work
+        ]
+        stats = self.stats(records)
+        hourly = {item["hour"]: item["seconds"] for item in stats["hourly_work"]}
+        self.assertEqual(hourly[14], 1800)
+        self.assertEqual(hourly[15], 3600)
+        self.assertEqual(hourly[23], 1800)
+        self.assertEqual(hourly[0], 1800)
+        self.assertEqual(hourly[9], 0)
+        self.assertEqual(stats["timed_work_seconds"], 9000)
+        self.assertEqual(stats["untimed_work_seconds"], 1800)
+        periods = {item["id"]: item for item in stats["work_periods"]}
+        self.assertEqual(periods["morning"]["seconds"], 0)
+        self.assertEqual(periods["afternoon"]["seconds"], 5400)
+        self.assertAlmostEqual(periods["afternoon"]["share"], 0.6)
+        self.assertEqual(periods["evening"]["seconds"], 1800)
+        self.assertEqual(periods["night"]["seconds"], 1800)
+
+    def test_manual_activity_overlap_rejected_unless_forced_without_overwriting(self):
+        first = d.add_manual_activity(self.db, dict(day=FIRST, category="research", seconds=3600, start_time="14:00"))
+        # Back-to-back (touching boundary 15:00) is not an overlap.
+        adjacent = d.add_manual_activity(self.db, dict(day=FIRST, category="course", seconds=1800, start_time="15:00"))
+        self.assertEqual(adjacent["start_time"], "15:00")
+        # Overlapping 14:30-15:00 raises OverlapConflictError.
+        with self.assertRaises(d.OverlapConflictError) as ctx:
+            d.add_manual_activity(self.db, dict(day=FIRST, category="reading", seconds=1800, start_time="14:30"))
+        self.assertEqual([c["id"] for c in ctx.exception.conflicts], [first["id"]])
+        # Forcing allow_overlap=True saves without overwriting existing records.
+        forced = d.add_manual_activity(self.db, dict(day=FIRST, category="reading", seconds=1800,
+                                                     start_time="14:30", allow_overlap=True))
+        saved_ids = {item["id"] for item in d.list_manual_activities(self.db)}
+        self.assertEqual(saved_ids, {first["id"], adjacent["id"], forced["id"]})
+        # Also detects overlap against external timer records passed in existing_records.
+        timer_record = activity(FIRST, "research", 3600, id="focus:10", start_time="09:00", end_time="10:00")
+        with self.assertRaises(d.OverlapConflictError) as ctx2:
+            d.add_manual_activity(self.db, dict(day=FIRST, category="course", seconds=1800, start_time="09:30"),
+                                  existing_records=[timer_record])
+        self.assertEqual([c["id"] for c in ctx2.exception.conflicts], ["focus:10"])
 
     def test_future_schema_is_not_downgraded_or_written(self):
         self.db.execute("PRAGMA user_version=99")

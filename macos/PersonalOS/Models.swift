@@ -68,17 +68,65 @@ func validatedSeconds(_ text: String, unit: Double, maximum: Double, allowZero: 
 func localDate(_ date: Date) -> String {
     let f = DateFormatter(); f.calendar = Calendar(identifier: .gregorian); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyy-MM-dd"; return f.string(from: date)
 }
+func localClockTime(_ date: Date) -> String {
+    let f = DateFormatter(); f.calendar = Calendar(identifier: .gregorian); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "HH:mm"; return f.string(from: date)
+}
 func parsedDate(_ string: String) -> Date {
     let f = DateFormatter(); f.calendar = Calendar(identifier: .gregorian); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyy-MM-dd"; return f.date(from: string) ?? Date()
 }
 func categoryColor(_ id: String) -> Color { Theme.category(id) }
 func goalStatus(_ goal: JSON) -> String {
     switch goal.string("status") {
-    case "met": return goal.string("kind") == "maximum_duration" ? String(localized: "当前未超限") : String(localized: "已达到")
+    case "met":
+        let kind = goal.string("kind")
+        if kind == "maximum_duration" { return String(localized: "当前未超限") }
+        if kind == "duration_range" { return String(localized: "恰在目标区间") }
+        if goal.string("unit") == "days" {
+            let extra = boundedNonnegativeInt(goal.number("actual") - goal.number("target"))
+            return extra > 0 ? String(localized: "已达标 · 超额 \(extra) 天") : String(localized: "本周已达标")
+        }
+        let over = goal.number("actual") - goal.number("target")
+        return over >= 60 ? String(localized: "已达标 · 超额 \(duration(over))") : String(localized: "本周已达标")
     case "over": return String(localized: "超出范围")
     case "observing": return String(localized: "仅观察")
     default: return String(localized: "尚有差距")
     }
+}
+func workGoalDetail(_ goal: JSON?) -> String {
+    guard let goal else { return String(localized: "本周已保存投入") }
+    let remaining = goal.number("target") - goal.number("actual")
+    let over = goal.number("actual") - goal.number("target")
+    if goal.string("status") == "met" || remaining <= 0 {
+        return over >= 60
+            ? String(localized: "本周目标已达成 · 超额 \(duration(over))")
+            : String(localized: "本周目标已达成，节奏稳健")
+    }
+    if remaining < 60 { return String(localized: "距目标不到 1 分钟") }
+    return String(localized: "距目标还差 \(duration(remaining))")
+}
+func researchDaysDetail(days: Int, goal: JSON?) -> String {
+    let base = String(localized: "\(days) 个有效投入日")
+    guard let goal else { return base }
+    let target = Int(goal.number("target"))
+    let actual = Int(goal.number("actual"))
+    if goal.string("status") == "met" || (target > 0 && actual >= target) {
+        let extra = max(0, actual - target)
+        return extra > 0
+            ? base + String(localized: " · 已达标，多坚持 \(extra) 天")
+            : base + String(localized: " · 本周已达标")
+    }
+    return base + String(localized: " · 目标 \(target) 天")
+}
+func readingDaysDetail(_ goal: JSON) -> String {
+    let target = Int(goal.number("target"))
+    let actual = Int(goal.number("actual"))
+    if goal.string("status") == "met" || (target > 0 && actual >= target) {
+        let extra = max(0, actual - target)
+        return extra > 0
+            ? String(localized: "本周阅读已达标 · 多坚持 \(extra) 天")
+            : String(localized: "本周阅读已达标，保持好节奏")
+    }
+    return String(localized: "目标 \(target) 天，各日累计 \(Int(goal.number("minimum_daily_seconds") / 60)) 分钟")
 }
 func goalAmount(_ goal: JSON) -> String {
     if goal.string("unit") == "days" { return String(localized: "\(Int(goal.number("actual"))) / \(Int(goal.number("target"))) 天") }
@@ -89,6 +137,8 @@ func goalAmount(_ goal: JSON) -> String {
 }
 
 final class AppModel: ObservableObject {
+    let mobileAccess = MobileAccess()
+    @Published private(set) var hostedAccess: JSON = [:]
     @Published var snapshot: JSON = [:]
     @Published var error: String?
     @Published var notice: String?
@@ -96,8 +146,11 @@ final class AppModel: ObservableObject {
     @Published var selectedWeek: String?
     @Published var inspiration: Inspiration? = Inspiration.make(day: localDate(Date()), timeZone: .current)
     @Published var showingSplash = false
+    @Published var activeCelebration: GoalCelebration?
     // Advances every second only while a timer runs, so elapsed time updates without a backend call.
     @Published private var clock = Date()
+    private let celebrationStore = CelebrationStore()
+    private var celebrationDismissWork: DispatchWorkItem?
     private var snapshotAt = Date()
     private var lastBackendPulse = Date()
     private let worker = DispatchQueue(label: "PersonalOS.backend")
@@ -115,6 +168,7 @@ final class AppModel: ObservableObject {
     var tasks: [JSON] { snapshot.objects("tasks") }
     var currentWeek: String { snapshot.string("week_start", localDate(Date())) }
     var currentDate: String { snapshot.string("today", localDate(Date())) }
+    var effectiveTimezone: String { snapshot.string("effective_timezone", profile.string("timezone")) }
     func categoryName(_ id: String) -> String { categories.first { $0.string("id") == id }?.string("name") ?? id }
     var liveElapsed: Double {
         let base = timer.number("elapsed_seconds")
@@ -122,9 +176,11 @@ final class AppModel: ObservableObject {
     }
 
     init() {
-        refresh()
         pulseTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.pulse() }
         observers.append(NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.refresh(quiet: true)
+        })
+        observers.append(NotificationCenter.default.addObserver(forName: .NSSystemTimeZoneDidChange, object: nil, queue: .main) { [weak self] _ in
             self?.refresh(quiet: true)
         })
         let center = NSWorkspace.shared.notificationCenter
@@ -136,6 +192,15 @@ final class AppModel: ObservableObject {
             self?.sleeping = false
             self?.send(["action": "timer", "command": "wake"], quiet: true)
         })
+        worker.async { [weak self] in
+            guard let self else { return }
+            let settings = (try? self.execute(["action": "hosted_status"])) ?? [:]
+            DispatchQueue.main.async {
+                self.hostedAccess = settings
+                if settings.isEmpty { self.mobileAccess.restore(backend: self.backendRoot) }
+                self.refresh()
+            }
+        }
     }
     deinit {
         pulseTimer?.invalidate()
@@ -152,7 +217,7 @@ final class AppModel: ObservableObject {
         if running { send(["action": "timer", "command": "tick"], quiet: true) } else { refresh(quiet: true) }
     }
 
-    private func backendRoot() throws -> URL {
+    func backendRoot() throws -> URL {
         var candidates: [URL] = []
         if let custom = ProcessInfo.processInfo.environment["PERSONAL_OS_BACKEND"] {
             let u = URL(fileURLWithPath: custom); candidates.append(custom.hasSuffix(".py") ? u.deletingLastPathComponent().deletingLastPathComponent() : u)
@@ -182,13 +247,19 @@ final class AppModel: ObservableObject {
         try process.run()
         let watchdog = DispatchWorkItem { if process.isRunning { process.terminate() } }
         DispatchQueue.global().asyncAfter(deadline: .now() + 25, execute: watchdog)
-        try input.fileHandleForWriting.write(contentsOf: JSONSerialization.data(withJSONObject: payload))
+        var request = payload
+        request["device_timezone"] = TimeZone.autoupdatingCurrent.identifier
+        try input.fileHandleForWriting.write(contentsOf: JSONSerialization.data(withJSONObject: request))
         try input.fileHandleForWriting.close()
         let data = output.fileHandleForReading.readDataToEndOfFile()
         let errorData = errors.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit(); watchdog.cancel()
         let value = (try? JSONSerialization.jsonObject(with: data)) as? JSON
-        if let failure = value?["error"] as? String { throw NSError(domain: "PersonalOS", code: 3, userInfo: [NSLocalizedDescriptionKey: failure]) }
+        if let failure = value?["error"] as? String {
+            var info: [String: Any] = [NSLocalizedDescriptionKey: failure]
+            if let code = value?["code"] as? String { info["code"] = code }
+            throw NSError(domain: "PersonalOS", code: 3, userInfo: info)
+        }
         guard process.terminationStatus == 0, let result = value else {
             let stderr = String(data: errorData, encoding: .utf8) ?? ""
             throw NSError(domain: "PersonalOS", code: 4, userInfo: [NSLocalizedDescriptionKey: stderr.isEmpty ? String(localized: "本地组件未返回有效结果，请重试。") : String(stderr.suffix(1600))])
@@ -204,16 +275,24 @@ final class AppModel: ObservableObject {
         worker.async { [weak self] in
             guard let self = self else { return }
             do {
-                let data = try self.execute(request)
+                var response = try self.execute(request)
+                let hostedSettings = response.removeValue(forKey: "hosted_access") as? JSON
+                let data = response
                 DispatchQueue.main.async {
                     // The backend measured elapsed time when the request started.
                     self.snapshotAt = requested; self.clock = Date(); self.lastBackendPulse = Date()
+                    let previousTimezone = self.effectiveTimezone
                     self.snapshot = data; self.loading = false; self.refreshing = false
+                    if let hostedSettings {
+                        self.hostedAccess = hostedSettings
+                        if self.mobileAccess.running || self.mobileAccess.starting { self.mobileAccess.disable() }
+                    }
                     let today = data["today"] as? String ?? localDate(Date())
-                    if self.inspiration?.day != today {
-                        let zone = TimeZone(identifier: (data["profile"] as? JSON)?.string("timezone") ?? "") ?? .current
+                    if self.inspiration?.day != today || previousTimezone != self.effectiveTimezone {
+                        let zone = TimeZone(identifier: self.effectiveTimezone) ?? .autoupdatingCurrent
                         self.inspiration = Inspiration.make(day: today, timeZone: zone)
                     }
+                    self.evaluateGoalCelebrations()
                     self.scheduleSmokeCapture()
                 }
             } catch {
@@ -224,7 +303,7 @@ final class AppModel: ObservableObject {
             }
         }
     }
-    func send(_ payload: JSON, quiet: Bool = false, message: String? = nil, completion: (() -> Void)? = nil) {
+    func send(_ payload: JSON, quiet: Bool = false, message: String? = nil, onOverlap: ((String) -> Void)? = nil, completion: (() -> Void)? = nil) {
         if !quiet { loading = true; error = nil }
         worker.async { [weak self] in
             guard let self = self else { return }
@@ -237,6 +316,12 @@ final class AppModel: ObservableObject {
                 }
             } catch {
                 DispatchQueue.main.async {
+                    let nsError = error as NSError
+                    if let onOverlap, nsError.userInfo["code"] as? String == "overlap_conflict" {
+                        self.loading = false
+                        onOverlap(nsError.localizedDescription)
+                        return
+                    }
                     self.loading = false; self.error = error.localizedDescription
                     self.writeSmokeFailure(error.localizedDescription)
                 }
@@ -253,12 +338,57 @@ final class AppModel: ObservableObject {
         selectedWeek = localDate(Calendar.current.date(byAdding: .day, value: offset * 7, to: date) ?? date)
         refresh()
     }
+    func evaluateGoalCelebrations() {
+        guard !showingSplash else { return }
+        let weekStart = snapshot.string("week_start")
+        let weekEnd = snapshot.string("week_end")
+        let today = currentDate
+        // Only auto-celebrate for the active current week, never when browsing past weeks.
+        guard !weekStart.isEmpty, !weekEnd.isEmpty, weekStart <= today, today <= weekEnd else { return }
+        let eligible = goals.filter { isCelebratableGoal($0) }
+        guard !eligible.isEmpty else { return }
+        let fresh = eligible.filter { !celebrationStore.hasCelebrated(weekStart: weekStart, goalID: $0.string("id")) }
+        guard !fresh.isEmpty else { return }
+        // Record all newly achieved goals at once so background refreshes never re-trigger them.
+        celebrationStore.markCelebrated(weekStart: weekStart, goalIDs: fresh.map { $0.string("id") })
+        let profileGoals = profile.objects("goals")
+        if let featured = fresh.max(by: { celebrationTier(for: $0, profileGoals: profileGoals) < celebrationTier(for: $1, profileGoals: profileGoals) }) {
+            presentCelebration(makeGoalCelebration(goal: featured, weekStart: weekStart, profileGoals: profileGoals, isReplay: false))
+        }
+    }
+    func replayCelebration(for goal: JSON) {
+        guard isCelebratableGoal(goal) else { return }
+        let weekStart = snapshot.string("week_start", currentWeek)
+        presentCelebration(makeGoalCelebration(goal: goal, weekStart: weekStart, profileGoals: profile.objects("goals"), isReplay: true))
+    }
+    func dismissCelebration() {
+        celebrationDismissWork?.cancel()
+        celebrationDismissWork = nil
+        withAnimation(.easeOut(duration: 0.28)) { activeCelebration = nil }
+    }
+    private func presentCelebration(_ celebration: GoalCelebration) {
+        celebrationDismissWork?.cancel()
+        withAnimation(.spring(response: 0.38, dampingFraction: 0.85)) { activeCelebration = celebration }
+        let expectedID = celebration.id
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.activeCelebration?.id == expectedID else { return }
+            withAnimation(.easeOut(duration: 0.4)) { self.activeCelebration = nil }
+        }
+        celebrationDismissWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + celebration.tier.duration, execute: work)
+    }
     func saveProfile(_ profile: JSON, completion: (() -> Void)? = nil) { send(["action": "save_profile", "profile": profile], message: String(localized: "设置已保存"), completion: completion) }
     func replaceProfileItem(_ collection: String, item: JSON, completion: (() -> Void)? = nil) {
         var value = profile; var items = value.objects(collection)
         if let i = items.firstIndex(where: { $0.string("id") == item.string("id") }) { items[i] = item }
         else { items.append(item) }
         value[collection] = items; saveProfile(value, completion: completion)
+    }
+    func removeProfileItem(_ collection: String, id: String, message: String? = nil, completion: (() -> Void)? = nil) {
+        var value = profile; var items = value.objects(collection)
+        items.removeAll { $0.string("id") == id }
+        value[collection] = items
+        send(["action": "save_profile", "profile": value], message: message ?? String(localized: "设置已保存"), completion: completion)
     }
     func importBackup() {
         guard !timer.flag("active") else {

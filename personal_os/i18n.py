@@ -75,11 +75,13 @@ def translate_snapshot(snapshot):
 
 
 EN = {
+    '跟随设备时区须为布尔值': 'Follow device time zone must be true or false',
     # Field names used inside the messages below.
     '日期': 'Date',
     '名称': 'Name',
     '活动日期': 'Activity date',
     '活动秒数': 'Activity seconds',
+    '起始时间': 'Start time',
     '类别 ID': 'Category ID',
     '类别名称': 'Category name',
     '目标 ID': 'Goal ID',
@@ -97,6 +99,7 @@ EN = {
 
     # Validation.
     '{field}须为 YYYY-MM-DD 日期': '{field} must be a YYYY-MM-DD date',
+    '{field}须为 HH:MM 时间': '{field} must be an HH:MM time',
     '{field}须为范围内的整数': '{field} must be a whole number within range',
     '{field}须以小写字母开头，仅允许小写字母、数字、下划线和连字符，长度 1–64':
         '{field} must start with a lowercase letter and use only lowercase letters, digits, underscores and hyphens (1–64 characters)',
@@ -134,6 +137,10 @@ EN = {
     '已有类别不能删除或更改 ID，请改为归档': 'Existing categories cannot be deleted or have their ID changed; archive them instead',
     '配置已被其他窗口更新，请刷新后重试': 'The settings were changed in another window; refresh and try again',
     '活动须为对象': 'The activity must be an object',
+    '允许重合须为布尔值': 'Allow overlap must be true or false',
+    '、': ', ',
+    '{summary} 等 {count} 条': '{summary} and {count} total',
+    '时间段与已有记录重合：{summary}。请修改时间，或选择强制保存。': 'This time overlaps with existing records: {summary}. Change the time, or force save without overwriting.',
     '请选择有效且未归档的类别': 'Choose a valid category that is not archived',
     '活动关联了不存在的目标': 'The activity refers to a goal that does not exist',
     '只能删除应用内补记的活动': 'Only time added in the app can be deleted',
@@ -185,6 +192,11 @@ EN = {
     '所选日期须与配置的每周起始日一致': 'The chosen date must match the configured first day of the week',
     '请求格式无效': 'Invalid request',
     '未知操作': 'Unknown action',
+    '无法连接 Personal OS 服务器，请检查网络和服务器地址。': 'Could not connect to the Personal OS server. Check the network and server address.',
+    '请输入有效的 HTTPS 服务器地址。': 'Enter a valid HTTPS server address.',
+    '服务器配对码无效。': 'The server pairing code is invalid.',
+    '服务器备份超过大小限制。': 'The server backup exceeds the size limit.',
+    '请先保存或丢弃当前计时，再切换到服务器。': 'Save or discard the current timer before connecting to the server.',
     '请先保存或丢弃当前计时，再恢复备份': 'Save or discard the current timer before restoring a backup',
     '%s 第 %s 行未识别，原文件已保留。': '%s line %s was not recognized; the original file is kept.',
     '无法读取 %s：%s': 'Cannot read %s: %s',
