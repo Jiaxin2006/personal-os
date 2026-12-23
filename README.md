@@ -18,11 +18,11 @@
 | --- | --- |
 | [![每日开屏显示梵高《麦田与柏树》和杜甫《望岳》的诗句](docs/demo/opening-zh-Hans.jpg)](docs/demo/opening-zh-Hans.jpg) | [![周复盘显示本周统计、示例笔记和下一周的调整](docs/demo/review-zh-Hans.jpg)](docs/demo/review-zh-Hans.jpg) |
 
-### 每周目标达成分级庆祝动效
+### 全景功能演示（英文界面 + 配字解说）
 
-本周目标达成后，总览与目标卡片会呈现正向达标与超额提示，并按目标级别自动触发不同庆祝动效（支持防重复打扰与点击 `✨` 随时重放）：**总工作投入**达成触发完整烟花（Fireworks），**达标天数**触发星轨灯火，**分类时长**触发丝瓣金箔，**建议投入范围**触发同心玉环（[下载 60fps 高清演示视频](docs/demo/celebrations.mp4)）。
+从每天离线的大都会名画与时令诗词开场，到实时专注计时、按小时工作分布与 SketchyBar 状态栏联动，再到每周目标达成时的正向文案与**总工作投入烟花高光**，以及对照定格数据的结构化周复盘——一段完整展示 Personal OS 的日常使用闭环（[下载 60fps 高清视频](docs/demo/personal-os-demo.mp4) · [单独预览四档庆祝动效](docs/demo/celebrations.mp4)）。
 
-![Personal OS 每周目标达成四档庆祝动效实机演示：总工作投入烟花、星轨灯火、丝瓣金箔与同心玉环](docs/demo/celebrations.gif)
+![Personal OS 全景功能演示：离线名画开屏、实时专注计时与按小时分布、每周目标达成烟花与结构化周复盘](docs/demo/personal-os-demo.gif)
 
 ## 核心功能
 

@@ -18,11 +18,11 @@ The overview puts weekly hours, qualifying days, and goal progress on one screen
 | --- | --- |
 | [![Daily opening with Van Gogh's Wheat Field with Cypresses and a translated seasonal poem](docs/demo/opening-en.jpg)](docs/demo/opening-en.jpg) | [![Weekly review with sample notes and a plan for the following week](docs/demo/review-en.jpg)](docs/demo/review-en.jpg) |
 
-### Tiered Weekly Goal Celebrations
+### Full Product Walkthrough
 
-When weekly goals are reached, the overview and goal cards switch to warm achieved/over-target copy and play a distinct celebration per goal tier (deduplicated per week, and replayable anytime via `✨`): full **Fireworks** for Total Work, **Constellation & Lantern Motes** for qualifying days, **Silk Petals & Gold Leaf** for category duration, and **Harmony Rings** for time-range goals ([watch 60fps HD video](docs/demo/celebrations.mp4)).
+From an offline Met painting and seasonal poem opening, to live focus tracking, 24-hour work rhythm, and SketchyBar sync, to warm goal-met milestones crowned by full **Fireworks** for Total Work, and structured weekly reviews alongside frozen stats ([watch 60fps HD video](docs/demo/personal-os-demo.mp4) · [all 4 celebration tiers clip](docs/demo/celebrations.mp4)).
 
-![Personal OS tiered weekly goal celebrations: Fireworks, Constellation, Silk Petals, and Harmony Rings](docs/demo/celebrations.gif)
+![Personal OS full product walkthrough: offline art opening, live timer and hourly work rhythm, weekly goals with Total Work fireworks, and structured weekly review](docs/demo/personal-os-demo.gif)
 
 ## Highlights
 
